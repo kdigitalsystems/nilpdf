@@ -27,8 +27,9 @@ import zipfile
 import pytest
 from pypdf import PdfReader, PdfWriter
 
-from test_engine import (box, make_encrypted_pdf, make_flat_page_png_base64, make_form_pdf, make_line_pdf,
-                         make_pdf, make_pdf_with_raw_image, make_signature_png_base64)
+from test_engine import (UNTOUCHED_FORM, box, form_state, make_encrypted_pdf, make_flat_page_png_base64,
+                         make_form_pdf, make_full_form_pdf, make_line_pdf, make_pdf, make_pdf_with_raw_image,
+                         make_signature_png_base64)
 from test_site_consistency import worker_packages
 
 BASE = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -525,3 +526,270 @@ def test_checker_reports_text_a_fixed_header_really_covers(browser):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# ── The tools, driven the way a visitor drives them ───────────────────────
+#
+# The tests above call the engine through the worker. These go through the
+# page: what it reads from pdf.js, what it shows, and what it sends. Each one
+# is a bug that was live because nothing exercised that path.
+
+def open_tool(page, site_url, tool):
+    page.goto(site_url + "/index.html", wait_until="load")
+    page.evaluate("(tool) => { ensureWorker(); openTool(tool); }", tool)
+    page.wait_for_function("() => isReady === true", timeout=BOOT_TIMEOUT_MS, polling=200)
+
+
+def pdf_file(name, data):
+    return {"name": name, "mimeType": "application/pdf", "buffer": data}
+
+
+def download_after(page, click):
+    with page.expect_download(timeout=120_000) as got:
+        page.click(click)
+    with open(got.value.path(), "rb") as f:
+        return f.read()
+
+
+def downloads_during(page, action, wait_ms=3000):
+    seen = []
+
+    def note(download):
+        seen.append(download)
+    page.on("download", note)
+    action()
+    page.wait_for_timeout(wait_ms)
+    page.remove_listener("download", note)
+    return seen
+
+
+def workspace_open(tool):
+    """True once the tool has opened a file and is showing it."""
+    return f"() => document.getElementById('{tool}-workspace').style.display !== 'none'"
+
+
+FORM_CONTROLS_JS = """(overlay) => ({
+    boxes:  [...document.querySelectorAll(overlay + ' input[type=checkbox]')].map(e => e.checked),
+    radios: [...document.querySelectorAll(overlay + ' input[type=radio]')].map(e => e.checked),
+    dropDown: document.querySelector(overlay + ' select:not([multiple])').value,
+    listBox: [...document.querySelector(overlay + ' select[multiple]').selectedOptions].map(o => o.value),
+})"""
+
+
+@pytest.mark.parametrize("tool", ["fillform", "fillsign"])
+def test_forms_show_and_keep_tick_boxes_radio_buttons_and_lists(page, site_url, tool):
+    """Typing a name and saving used to untick every box, clear every radio
+    group, and fail outright on a form with a drop-down."""
+    overlay = f"#{tool}-overlay"
+    open_tool(page, site_url, tool)
+    page.set_input_files(f"#{tool}-upload", pdf_file("form.pdf", make_full_form_pdf()))
+    page.wait_for_selector(f"{overlay} .fillform-field", timeout=60_000)
+
+    assert page.evaluate(FORM_CONTROLS_JS, overlay) == {
+        "boxes": [True, False], "radios": [True, False], "dropDown": "B", "listBox": ["B"]}
+
+    page.fill(f"{overlay} input[type=text]", "Ada")
+    assert form_state(download_after(page, f"#{tool}-btn")) == {**UNTOUCHED_FORM, "name": "Ada"}
+
+    page.locator(f"{overlay} input[type=checkbox]").nth(0).uncheck()
+    page.locator(f"{overlay} input[type=checkbox]").nth(1).check()
+    page.locator(f"{overlay} input[type=radio]").nth(1).check()
+    page.select_option(f"{overlay} select:not([multiple])", "C")
+    page.select_option(f"{overlay} select[multiple]", ["A", "C"])
+    assert form_state(download_after(page, f"#{tool}-btn")) == {
+        "name": "Ada", "cb_ticked": ["/Off"], "cb_empty": ["/Yes"], "grp": ["/Off", "/optB"], "dd": "C", "lb": ["A", "C"]}
+
+
+def test_form_boxes_sit_on_their_fields_on_a_rotated_page(page, site_url):
+    """The boxes were placed from each field's own rectangle, which knows
+    nothing about the page being shown turned."""
+    open_tool(page, site_url, "fillform")
+    page.set_input_files("#fillform-upload", pdf_file("form.pdf", make_full_form_pdf(rotate=90)))
+    page.wait_for_selector("#fillform-overlay .fillform-field", timeout=60_000)
+    got = page.evaluate("""() => {
+        const canvas = document.getElementById('fillform-canvas');
+        const el = document.querySelector('#fillform-overlay input[type=text]');
+        return { canvas: [canvas.width, canvas.height],
+                 box: [el.style.left, el.style.top, el.style.width, el.style.height].map(parseFloat) };
+    }""")
+    # A 612 x 792 page turned a quarter is shown 792 wide; the text field is at
+    # x 100-300, y 700-720. Turned clockwise, the page's bottom edge is on the
+    # left: across = y, down = x.
+    scale = got["canvas"][0] / 792
+    assert got["canvas"][1] == pytest.approx(612 * scale, abs=1)
+    assert got["box"] == pytest.approx([700 * scale, 100 * scale, 20 * scale, 200 * scale], abs=1.5)
+
+
+def test_a_failed_merge_says_why_and_a_finished_one_says_so(page, site_url):
+    """Merge's status line hid itself when a run ended, so a failure showed
+    nothing at all."""
+    open_tool(page, site_url, "merge")
+    page.set_input_files("#pdf-upload", [pdf_file("a.pdf", make_pdf(1)),
+                                         pdf_file("locked.pdf", make_encrypted_pdf(password="pw"))])
+    page.click("#merge-btn")
+    page.wait_for_function("() => document.getElementById('status').classList.contains('text-red')", timeout=120_000)
+    assert page.is_visible("#status")
+    assert "password" in page.inner_text("#status").lower()
+
+    page.fill("#merge-password", "pw")
+    assert pages(download_after(page, "#merge-btn")) >= 2
+    page.wait_for_function("() => document.getElementById('status').textContent.includes('Done')", timeout=30_000)
+    assert page.is_visible("#status")
+
+
+def test_rotate_does_not_turn_every_page_when_the_page_box_names_none(page, site_url):
+    """Text that parsed to no page ("odd") was sent as an empty list, which
+    means every page, while the preview said "Rotating 0 page(s)"."""
+    open_tool(page, site_url, "rotate")
+    page.set_input_files("#rotate-upload", pdf_file("three.pdf", make_pdf(3)))
+    page.wait_for_selector("#rotate-thumbnail-grid canvas", timeout=60_000)
+
+    page.fill("#rotate-pages", "odd")
+    assert downloads_during(page, lambda: page.click("#rotate-btn")) == []
+    assert "Enter page numbers" in page.inner_text("#rotate-status")
+    assert "Enter page numbers" in page.inner_text("#rotate-preview")
+
+    page.fill("#rotate-pages", "2\u20133")                 # an en dash, as a phone types it
+    rotated = PdfReader(io.BytesIO(download_after(page, "#rotate-btn")))
+    assert [p.rotation for p in rotated.pages] == [0, 90, 90]
+
+    page.fill("#rotate-pages", "")
+    everything = PdfReader(io.BytesIO(download_after(page, "#rotate-btn")))
+    assert [p.rotation for p in everything.pages] == [90, 90, 90]
+
+
+def test_inspect_says_whether_a_file_is_encrypted(page, site_url):
+    """It read a property pdf.js does not have, and always said "No"."""
+    open_tool(page, site_url, "inspect")
+
+    def encrypted(data, password=""):
+        page.set_input_files("#inspect-upload", pdf_file("x.pdf", data))
+        page.fill("#inspect-password", password)
+        page.click("#inspect-btn")
+        page.wait_for_selector("#inspect-results .inspect-row", timeout=60_000)
+        rows = page.evaluate("""() => Object.fromEntries([...document.querySelectorAll('#inspect-results .inspect-row')]
+            .map(r => [r.querySelector('.inspect-key')?.textContent, r.querySelector('.inspect-val')?.textContent]))""")
+        return rows["Encrypted"]
+
+    assert encrypted(make_encrypted_pdf(password="pw"), "pw") == "Yes"
+    assert encrypted(make_pdf(1)) == "No"
+
+
+def coloured_pages():
+    """Four pages, each one solid colour, so a canvas says which it shows."""
+    from reportlab.pdfgen import canvas as rl_canvas
+    colours = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)]
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=(300, 300))
+    for r, g, b in colours:
+        c.setFillColorRGB(r / 255, g / 255, b / 255)
+        c.rect(0, 0, 300, 300, stroke=0, fill=1)
+        c.showPage()
+    c.save()
+    return buf.getvalue(), colours
+
+
+@pytest.mark.parametrize("tool", ["redact", "edit", "sign", "fillsign"])
+def test_two_quick_clicks_on_next_show_the_page_the_label_names(page, site_url, tool):
+    """The second click started a second drawing on the same canvas, which
+    pdf.js refuses: page 2 stayed on screen while the label, and whatever was
+    drawn next, belonged to page 3. In Redact that put the black boxes on a
+    page the visitor was not looking at."""
+    data, colours = coloured_pages()
+    open_tool(page, site_url, tool)
+    page.set_input_files(f"#{tool}-upload", pdf_file("pages.pdf", data))
+    page.wait_for_function(
+        f"() => document.getElementById('{tool}-page-indicator').textContent.trim() === 'Page 1 / 4'"
+        f" && document.getElementById('{tool}-canvas').width > 300", timeout=60_000)
+
+    page.evaluate(f"() => {{ const next = document.getElementById('{tool}-next-page'); next.click(); next.click(); }}")
+    page.wait_for_function(
+        f"() => document.getElementById('{tool}-page-indicator').textContent.trim() === 'Page 3 / 4'"
+        f" && !document.getElementById('{tool}-overlay').classList.contains('is-rendering')", timeout=30_000)
+    page.wait_for_timeout(500)
+
+    shown = page.evaluate(f"""() => {{
+        const canvas = document.getElementById('{tool}-canvas');
+        return [...canvas.getContext('2d').getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data].slice(0, 3);
+    }}""")
+    assert shown == list(colours[2]), f"the label says page 3 but the canvas shows {shown}"
+    assert page.inner_text(f"#{tool}-page-indicator").strip() == "Page 3 / 4"
+
+
+def test_enter_on_a_focused_button_presses_only_that_button(page, site_url):
+    """A page-wide shortcut pressed the open tool's main button on Enter
+    wherever the focus was. On that button itself the job started twice, and
+    the second download got a made-up name."""
+    data, _colours = coloured_pages()
+    open_tool(page, site_url, "redact")
+    page.set_input_files("#redact-upload", pdf_file("pages.pdf", data))
+    page.wait_for_function(workspace_open("redact"), timeout=60_000)
+    page.focus("#redact-next-page")
+    page.keyboard.press("Enter")
+    page.wait_for_function(
+        "() => document.getElementById('redact-page-indicator').textContent.trim() === 'Page 2 / 4'", timeout=30_000)
+    page.wait_for_timeout(500)
+    assert "text-red" not in page.get_attribute("#redact-status", "class"), page.inner_text("#redact-status")
+
+    page.evaluate("() => openTool('rotate')")
+    page.set_input_files("#rotate-upload", pdf_file("three.pdf", make_pdf(3)))
+    page.wait_for_selector("#rotate-thumbnail-grid canvas", timeout=60_000)
+    page.focus("#rotate-btn")
+    started = downloads_during(page, lambda: page.keyboard.press("Enter"), wait_ms=8000)
+    assert [d.suggested_filename for d in started] == ["three_rotated.pdf"]
+
+
+@pytest.mark.parametrize("tool,ready", [
+    ("redact", workspace_open("redact")),
+    ("sign", workspace_open("sign")),
+    ("reorder", "() => document.querySelectorAll('#thumbnail-grid canvas').length === 2"),
+    ("fillform", "() => document.querySelectorAll('#fillform-overlay .fillform-field').length > 0"),
+], ids=["redact", "sign", "reorder", "fillform"])
+def test_a_password_typed_after_choosing_the_file_opens_it(page, site_url, tool, ready):
+    """The message said to enter the password "and try again", and there was
+    nothing to try: choosing the same file twice is not a change."""
+    locked = make_form_pdf(password="pw") if tool == "fillform" else make_encrypted_pdf(2, password="pw")
+    open_tool(page, site_url, tool)
+    page.set_input_files(f"#{tool}-upload", pdf_file("locked.pdf", locked))
+    page.wait_for_function(
+        f"() => {{ const s = document.getElementById('{tool}-status');"
+        " return s.classList.contains('text-red') && /password/i.test(s.textContent); }", timeout=60_000)
+    assert page.evaluate(ready) is False
+
+    page.fill(f"#{tool}-password", "pw")
+    page.press(f"#{tool}-password", "Enter")
+    page.wait_for_function(ready, timeout=60_000)
+    assert "text-red" not in page.get_attribute(f"#{tool}-status", "class")
+
+
+SVG_SIGNATURE = (b'<svg xmlns="http://www.w3.org/2000/svg" width="300" height="100">'
+                 b'<path d="M10 80 L290 20" stroke="#0000cc" stroke-width="12"/></svg>')
+
+
+def test_an_uploaded_signature_in_any_format_the_browser_shows_is_signed(page, site_url):
+    """An SVG previewed, placed, and "Done! File downloaded." appeared: the
+    PDF had no signature in it. The engine cannot read SVG, and skipped it."""
+    open_tool(page, site_url, "sign")
+    page.set_input_files("#sign-upload", pdf_file("doc.pdf", make_line_pdf()))
+    page.wait_for_function(workspace_open("sign"), timeout=60_000)
+    page.click("#sign-mode-upload")
+    page.set_input_files("#sign-upload-image", {"name": "sig.svg", "mimeType": "image/svg+xml", "buffer": SVG_SIGNATURE})
+    page.wait_for_function("() => document.getElementById('sign-upload-preview').src.startsWith('data:image/png')",
+                           timeout=30_000)
+    page.check("#sign-remember")
+    page.click("#sign-add-btn")
+    page.wait_for_selector("#sign-overlay .sign-item", timeout=30_000)
+    signed = PdfReader(io.BytesIO(download_after(page, "#sign-btn")))
+    assert len(signed.pages[0].images) == 1
+
+    # A saved signature keeps its own shape (it was always reused at 400:140).
+    page.wait_for_function("() => !document.getElementById('sign-use-saved').hidden", timeout=30_000)
+    before = page.locator("#sign-overlay .sign-item").count()
+    page.click("#sign-use-saved")
+    page.wait_for_function(f"() => document.querySelectorAll('#sign-overlay .sign-item').length > {before}",
+                           timeout=30_000)
+    box = page.evaluate("""() => { const items = document.querySelectorAll('#sign-overlay .sign-item');
+                                   const r = items[items.length - 1].getBoundingClientRect();
+                                   return r.width / r.height; }""")
+    assert box == pytest.approx(3.0, rel=0.08)
+
