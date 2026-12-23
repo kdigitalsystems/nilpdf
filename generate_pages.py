@@ -492,12 +492,13 @@ TOOLS = [
         'keywords': 'check pdf redaction, is my pdf redacted, redacted text still visible, find hidden text in pdf, verify pdf redaction, black box redaction check',
         'bullets': [
             'Finds text still in the file under black boxes, white-out and pasted images',
+            'Catches text "highlighted" in black, which is still there in black on black',
             'Spots redactions that were marked but never applied',
             'Finds text that survives in earlier saved versions of the same file',
             'Needs only the redacted PDF, not the original',
             'The PDF never leaves your device, so it is safe to check sensitive documents',
         ],
-        'body_text': 'Most failed redactions look perfect. Someone draws a black rectangle over a name or a number, the page looks blacked out, and the file is sent. But the rectangle is only drawn on top: the text underneath is still in the PDF, and anyone can select it, copy it, or search for it. NilPDF Check Redaction reads the document the way a script would and reports any text that is covered by a shape or image drawn over it, any redaction mark that was never applied, and any text kept in an earlier saved version of the file. It works on the redacted file alone, so you can check a document before you send it or one you have been sent. Everything runs in your browser, so the file you are checking is never uploaded.',
+        'body_text': 'Most failed redactions look perfect. Someone draws a black rectangle over a name or a number, the page looks blacked out, and the file is sent. But the rectangle is only drawn on top: the text underneath is still in the PDF, and anyone can select it, copy it, or search for it. NilPDF Check Redaction reads the document the way a script would and reports any text that is covered by a shape or image drawn over it, any text written in the same colour as the box behind it (which is all that highlighting in black does), any redaction mark that was never applied, and any text kept in an earlier saved version of the file. It works on the redacted file alone, so you can check a document before you send it or one you have been sent. Everything runs in your browser, so the file you are checking is never uploaded.',
         'how_to_name': 'How to check whether a PDF is really redacted',
         'how_to_steps': [
             ('Open NilPDF Check Redaction', 'Visit nilpdf.com and select the Check Redaction tool.'),

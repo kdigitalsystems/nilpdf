@@ -1,4 +1,5 @@
 import io
+import re
 import zipfile
 from pypdf import PdfWriter, PdfReader
 
@@ -984,24 +985,76 @@ def process_fill_and_sign(js_buf, field_values, edits, signatures, flatten=False
 # ── Redaction checker ──────────────────────────────────────────────────────
 #
 # Answers "is this PDF really redacted?" without needing the original. The
-# common failure is a box drawn on top of text that is still in the file:
-# invisible on screen, but copy, search and extraction all still find it. It
-# looks for three ways text can survive:
+# common failure is text that is still in the file but can't be seen on the
+# page: copy, search and extraction all still find it. It looks for four ways
+# text can survive:
 #
 #   covered_text          text painted first, then an opaque shape or image
 #                         painted over it (black box, white-out, image patch)
+#   same_colour_text      text painted on top of a box in the box's own colour:
+#                         black on black is what "highlighting in black" in a
+#                         word processor produces
 #   unapplied_redaction   a /Redact annotation marked but never applied, or a
-#                         dark annotation box sitting over live text
+#                         filled annotation box sitting over live text
 #   earlier_revision      text present in an earlier saved version of the file
 #                         (incremental updates) but not in the final one
 #
-# Paint order is what separates a redaction box from a table background: a
-# shape only hides text drawn *before* it. Semi-transparent shapes (highlighter
-# style, fill alpha < 1) are ignored since the text shows through.
+# The page is read as a stack of layers in paint order. A shape hides text
+# drawn before it; text drawn after a shape sits on top and shows, unless it
+# is the shape's colour. Getting any of the following wrong either misses
+# redactions or cries wolf on ordinary documents, and each was a real defect
+# found by running the checker on real files (tests/test_engine.py has a case
+# for each; scripts/evaluate_checker.py measures the whole thing):
+#
+#   what covers     an upright rectangle, a thick straight line, or an image
+#                   of one flat colour. Curves and outlines are mostly empty
+#                   space. A picture over text is how a scan with OCR is
+#                   built, so it gets a note, not a finding.
+#   clipping        a shape only paints inside the current clip. A web page
+#                   printed to PDF is one page-sized rectangle clipped to the
+#                   printable area. Word shades a table cell with a rectangle
+#                   clipped to a frame around the text.
+#   fill rules      a rectangle inside another in one path is a border, not
+#                   a filled box.
+#   form XObjects   a reusable fragment has its own coordinates, resources and
+#                   clip, placed on the page by the matrix in force where it
+#                   is drawn. Flattened annotations arrive this way.
+#   transparency    translucent fills, blend modes, soft masks, masked images,
+#                   hatching patterns and text used as a stencil let what is
+#                   underneath show through.
+#   positions       each character is placed from where its text operator
+#                   starts, using the font's widths and the kerning in the
+#                   operator, so a box over one word reports that word.
+#   repeats         words drawn again on top of whatever covers them (a
+#                   shadow, a chart label set twice) aren't hidden.
+#   labels          "Redacted", "Privileged", XXXXX or a date stamped in
+#                   every box is the redaction tool's own marking.
+#
+# When in doubt a layer is treated as not hiding anything. A missed finding
+# here is bad, but a checker that flags ordinary documents gets switched off.
 
 _FILL_OPS = {b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*"}
-_CHAR_WIDTH_EM = 0.5          # average glyph advance, as a fraction of font size
-_COVER_RATIO = 0.6            # a character counts as hidden if its sample point is inside
+_STROKE_OPS = {b"S", b"s", b"B", b"B*", b"b", b"b*"}
+_PAINT_OPS = _FILL_OPS | _STROKE_OPS | {b"n"}
+_SHOW_OPS = {b"Tj", b"TJ", b"'", b'"'}
+_IDENTITY = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+_NOTHING = (0.0, 0.0, 0.0, 0.0)   # a clip region with nothing left in it
+_CHAR_WIDTH_EM = 0.5              # glyph advance when a font's own widths can't be read
+_SAME_COLOUR = 0.1                # largest difference in any channel for two colours to look alike
+_MIN_COVER = 2.0                  # points; anything thinner is a rule or an underline, not a box
+_MARKER_WIDTH = 5.0               # points; a straight line at least this thick is a marker stroke, not a rule
+_PATCH_BYTES = 4 << 20            # largest image whose pixels are read to see whether it is one flat colour
+_ENCODED_IMAGES = {"/DCTDecode", "/JPXDecode", "/CCITTFaxDecode", "/JBIG2Decode"}
+_UNDECODED = re.compile(r"(?:/[A-Za-z0-9._]+\s*){3,}")
+_PLAIN_SPACES = {"/DeviceGray", "/DeviceRGB", "/DeviceCMYK", "/CalGray", "/CalRGB", "/ICCBased"}
+_DARKENING_BLENDS = {"/Multiply", "/Darken", "/ColorBurn"}
+_STAMP_REPEATS = 3                # the same date under this many boxes is a tool's stamp, not content
+# What redaction tools write inside their own boxes. Finding it there means the
+# redaction worked. The list follows Free Law Project's x-ray, which arrived
+# at it from court filings.
+_LABEL_WORDS = re.compile(r"redacted\s+and\s+publicly\s+filed|name\s+redacted|redact(?:ed|ion)?|confidential|"
+                          r"privileged?|sealed|(?:filed\s+)?under\s+seal|withheld", re.IGNORECASE)
+_DATE = re.compile(r"[0-3]?\d[/\-.][0-3]?\d[/\-.]\d{2,4}")
 
 
 def _matmul(m1, m2):
@@ -1021,8 +1074,63 @@ def _bbox(points):
     return (min(xs), min(ys), max(xs), max(ys))
 
 
-def _inside(box, x, y, pad=0.5):
-    return box[0] - pad <= x <= box[2] + pad and box[1] - pad <= y <= box[3] + pad
+def _inside(box, x, y):
+    return box[0] <= x <= box[2] and box[1] <= y <= box[3]
+
+
+def _clip_to(box, clip):
+    """`box` cut down to the clip region, or None if nothing of it is left.
+    A clip of None means nothing has been clipped."""
+    if clip is None:
+        return box
+    out = (max(box[0], clip[0]), max(box[1], clip[1]), min(box[2], clip[2]), min(box[3], clip[3]))
+    return out if out[0] < out[2] and out[1] < out[3] else None
+
+
+def _in_path(subpaths, even_odd, x, y):
+    """Whether a point is inside a path, by the rule the path was used with."""
+    crossings = winding = 0
+    for pts in subpaths:
+        for k in range(len(pts)):
+            x1, y1 = pts[k]
+            x2, y2 = pts[(k + 1) % len(pts)]
+            if (y1 <= y) != (y2 <= y) and x1 + (y - y1) * (x2 - x1) / (y2 - y1) > x:
+                crossings += 1
+                winding += 1 if y2 > y1 else -1
+    return crossings % 2 == 1 if even_odd else winding != 0
+
+
+def _covers(layer, x, y):
+    """Whether a layer paints the point: inside its box, and inside every
+    clip path that wasn't a plain rectangle (those are already in the box)."""
+    box = layer[1]
+    return (box[0] <= x <= box[2] and box[1] <= y <= box[3]
+            and all(_in_path(subpaths, even_odd, x, y) for even_odd, subpaths in layer[5]))
+
+
+def _rectangle(points, curved):
+    """The box a subpath fills, if it is an upright rectangle; None otherwise.
+    Only rectangles count as covers: the bounding box of a circle, an arrow or
+    a letter drawn as an outline is mostly empty space."""
+    if curved:
+        return None
+    corners = []
+    for p in points:
+        if not corners or abs(p[0] - corners[-1][0]) > 0.01 or abs(p[1] - corners[-1][1]) > 0.01:
+            corners.append(p)
+    if len(corners) > 1 and abs(corners[0][0] - corners[-1][0]) <= 0.01 and abs(corners[0][1] - corners[-1][1]) <= 0.01:
+        corners.pop()
+    if len(corners) != 4:
+        return None
+    box = _bbox(corners)
+    seen = set()
+    for x, y in corners:
+        left, right = abs(x - box[0]) <= 0.5, abs(x - box[2]) <= 0.5
+        bottom, top = abs(y - box[1]) <= 0.5, abs(y - box[3]) <= 0.5
+        if not (left or right) or not (bottom or top):
+            return None
+        seen.add((left, bottom))
+    return box if len(seen) == 4 else None
 
 
 def _color_name(rgb):
@@ -1044,90 +1152,423 @@ def _to_rgb(args):
     return None
 
 
-def _page_paint_events(page):
-    """Walk a page's content in paint order and return (texts, covers).
+def _same_colour(a, b):
+    return a is not None and b is not None and max(abs(x - y) for x, y in zip(a, b)) <= _SAME_COLOUR
 
-    texts:  [(order, text, [(x, y) sample point per character], font_size)]
-    covers: [(order, bbox, kind, colour)] for opaque filled shapes and images
-    """
-    texts, covers = [], []
-    order = [0]
-    state = {"fill": (0.0, 0.0, 0.0), "alpha": 1.0}
-    stack = []
-    path = []
 
-    ext_gstates = {}
-    xobjects = {}
+def _resource_maps(holder, fallback=None):
+    """The lookup tables drawing operators refer to by name, from a page or a
+    form XObject. A form without resources of its own uses its parent's."""
+    out = {"/ExtGState": {}, "/XObject": {}, "/ColorSpace": {}}
     try:
-        res = page.get("/Resources")
-        res = res.get_object() if res is not None else {}
-        gs = res.get("/ExtGState")
-        ext_gstates = gs.get_object() if gs is not None else {}
-        xo = res.get("/XObject")
-        xobjects = xo.get_object() if xo is not None else {}
+        res = holder.get("/Resources")
+        if res is None:
+            return fallback or out
+        res = res.get_object()
+        for key in out:
+            val = res.get(key)
+            if val is not None:
+                out[key] = val.get_object()
     except Exception:
         pass
+    return out
+
+
+def _colour_space(name, spaces):
+    """What numbers in a colour space mean, as far as hiding text goes:
+
+        "plain"     grey, RGB or CMYK values: the colour is known
+        "pattern"   a tiling or shading pattern, such as hatching. It may
+                    leave most of the area unpainted, so it covers nothing.
+        "other"     a spot colour or a palette index: solid paint, but how
+                    light or dark it is can't be told from the number
+    """
+    try:
+        name = str(name)
+        if name not in _PLAIN_SPACES and name != "/Pattern":
+            space = spaces.get(name)
+            space = space.get_object() if space is not None else None
+            name = str(space[0]) if isinstance(space, list) and space else str(space)
+        return "plain" if name in _PLAIN_SPACES else "pattern" if name == "/Pattern" else "other"
+    except Exception:
+        return "other"
+
+
+def _flat_colour(image, cache):
+    """What an image looks like, for deciding whether it hides text:
+
+        ("flat", rgb or None)   every pixel is the same colour: a patch, such
+                                as a black rectangle pasted over a name
+        ("picture", None)       anything else, or pixels that can't be read
+                                here (JPEG and fax encodings need a decoder)
+
+    Text behind a picture is nearly always the picture's own text: the
+    words of a scan, or of a logo. Text behind a flat patch has been hidden."""
+    ref = getattr(image, "indirect_reference", None)
+    key = (ref.idnum, ref.generation) if ref is not None else id(image)
+    if key in cache:
+        return cache[key]
+    found = ("picture", None)
+    try:
+        filters = image.get("/Filter", [])
+        filters = {str(f) for f in (filters if isinstance(filters, list) else [filters])}
+        width, height = int(image["/Width"]), int(image["/Height"])
+        bits = int(image.get("/BitsPerComponent", 8))
+        if not filters & _ENCODED_IMAGES and bits == 8 and 0 < width * height <= _PATCH_BYTES:
+            data = image.get_data()
+            channels = len(data) // (width * height)
+            pixel = data[:channels]
+            if channels in (1, 3, 4) and data[:width * height * channels] == pixel * (width * height):
+                space = image.get("/ColorSpace")
+                space = space.get_object() if hasattr(space, "get_object") else space
+                name = str(space[0] if isinstance(space, list) and space else space)
+                # An index into a palette is one byte too, but not a grey level.
+                known = name in _PLAIN_SPACES and "/Decode" not in image
+                found = ("flat", _to_rgb([b / 255.0 for b in pixel]) if known else None)
+    except Exception:
+        found = ("picture", None)
+    cache[key] = found
+    return found
+
+
+def _char_widths(font_dict, cache):
+    """(widths by character in thousandths of the font size, width of a space)
+    for a font, or None when they can't be read and an average has to do."""
+    if font_dict is None:
+        return None
+    ref = getattr(font_dict, "indirect_reference", None)
+    key = (ref.idnum, ref.generation) if ref is not None else id(font_dict)
+    if key not in cache:
+        found = None
+        try:
+            # Not part of pypdf's public interface, but the same in pypdf 6 and
+            # 7. If it moves, the average is used and the tests on character
+            # positions say so.
+            from pypdf.generic._font import Font
+            font = Font.from_font_resource(font_dict)
+            widths = getattr(font, "character_widths", None)
+            if widths:
+                found = (widths, float(getattr(font, "space_width", 0) or 250.0))
+        except Exception:
+            found = None
+        cache[key] = found
+    return cache[key]
+
+
+def _page_paint_events(page):
+    """Walk a page's content in paint order and return (texts, layers, the
+    page's text as pypdf extracts it).
+
+    texts:  [(order, text, [(x, y) at the middle of each character], colour, invisible, height)]
+    layers: [(order, box, kind, colour, solid, clips)] for every fill, image
+            and shading. `solid` means the layer is an opaque rectangle, or
+            an image of one flat colour, that hides what is under it. The
+            others are recorded because they change what is behind later
+            text, which matters when deciding whether that text is the
+            colour of its background. An opaque image that isn't one flat
+            colour has the kind "picture".
+            `clips` are the clip paths in force that weren't rectangles; use
+            _covers() to ask whether a layer paints a point.
+    """
+    texts, layers = [], []
+    order = [0]
+    state = {"fill": (0.0, 0.0, 0.0), "space": "plain", "alpha": 1.0, "blend": "/Normal", "masked": False,
+             "stroke": (0.0, 0.0, 0.0), "stroke_space": "plain", "stroke_alpha": 1.0, "width": 1.0,
+             "clip": None, "clips": (), "lettering": False, "mode": 0, "tc": 0.0, "tw": 0.0, "tz": 1.0}
+    stack = []
+    path = []                  # subpaths: [points on the page, has a curve]
+    clip_pending = [None]      # the clip operator waiting for its path to be finished
+    shows = []                 # state at each text-showing operator not yet handed to on_text
+    env = {"base": _IDENTITY, "res": _resource_maps(page), "floor": 0}
+    frames = []                # what to restore when a form XObject ends
+    entered = []               # per Do operator: did it start a form?
+    width_cache, image_cache = {}, {}
+
+    def opaque(stroke=False):
+        colour, space, alpha = (("stroke", "stroke_space", "stroke_alpha") if stroke else ("fill", "space", "alpha"))
+        # Text modes 4 to 7 turn the letters themselves into the clip. What is
+        # painted next only fills their shapes, which is how lettering is
+        # filled with an image or a gradient. It covers nothing.
+        if state[alpha] < 0.99 or state["masked"] or state["lettering"] or state[space] == "pattern":
+            return False
+        if state["blend"] in ("/Normal", "/Compatible"):
+            return True
+        # Multiplying by black still gives black: a black "highlighter" hides text.
+        return state["blend"] in _DARKENING_BLENDS and _color_name(state[colour]) == "black"
+
+    def on_page(cm, x, y):
+        return _apply(_matmul(cm, env["base"]), x, y)
 
     def before(op, args, cm, tm):
         order[0] += 1
         if op == b"q":
             stack.append(dict(state))
         elif op == b"Q":
-            if stack:
+            if len(stack) > env["floor"]:
                 state.update(stack.pop())
-        elif op in (b"rg", b"g", b"k", b"sc", b"scn"):
-            rgb = _to_rgb(args)
-            if rgb is not None:
-                state["fill"] = rgb
+        elif op in (b"g", b"rg", b"k"):
+            state["fill"], state["space"] = _to_rgb(args), "plain"
+        elif op == b"cs" and args:
+            state["space"] = _colour_space(args[0], env["res"]["/ColorSpace"])
+            state["fill"] = (0.0, 0.0, 0.0) if state["space"] == "plain" else None
+        elif op in (b"sc", b"scn"):
+            state["fill"] = _to_rgb(args) if state["space"] == "plain" else None
+        elif op in (b"G", b"RG", b"K"):
+            state["stroke"], state["stroke_space"] = _to_rgb(args), "plain"
+        elif op == b"CS" and args:
+            state["stroke_space"] = _colour_space(args[0], env["res"]["/ColorSpace"])
+            state["stroke"] = (0.0, 0.0, 0.0) if state["stroke_space"] == "plain" else None
+        elif op in (b"SC", b"SCN"):
+            state["stroke"] = _to_rgb(args) if state["stroke_space"] == "plain" else None
+        elif op == b"w" and args:
+            # Line width is in the units of the matrix in force when the line is stroked.
+            state["width"] = float(args[0])
         elif op == b"gs" and args:
             try:
-                g = ext_gstates[args[0]].get_object()
+                g = env["res"]["/ExtGState"][args[0]].get_object()
                 if "/ca" in g:
                     state["alpha"] = float(g["/ca"])
+                if "/CA" in g:
+                    state["stroke_alpha"] = float(g["/CA"])
+                if "/LW" in g:
+                    state["width"] = float(g["/LW"])
+                if "/BM" in g:
+                    bm = g["/BM"]
+                    state["blend"] = str(bm[0] if isinstance(bm, list) and bm else bm)
+                if "/SMask" in g:
+                    state["masked"] = str(g["/SMask"]) != "/None"
             except Exception:
                 pass
+        elif op == b"Tr" and args:
+            state["mode"] = int(float(args[0]))
+        elif op == b"Tc" and args:
+            state["tc"] = float(args[0])
+        elif op == b"Tw" and args:
+            state["tw"] = float(args[0])
+        elif op == b"Tz" and args:
+            state["tz"] = float(args[0]) / 100.0
+        elif op == b'"' and len(args) == 3:
+            state["tw"], state["tc"] = float(args[0]), float(args[1])
         elif op == b"re" and len(args) == 4:
             x, y, w, h = (float(a) for a in args)
-            path.append(_bbox([_apply(cm, x, y), _apply(cm, x + w, y), _apply(cm, x, y + h), _apply(cm, x + w, y + h)]))
-        elif op in _FILL_OPS:
-            if state["alpha"] >= 0.99:
-                for box in path:
-                    covers.append((order[0], box, "shape", _color_name(state["fill"])))
+            path.append([[on_page(cm, x, y), on_page(cm, x + w, y), on_page(cm, x + w, y + h), on_page(cm, x, y + h)],
+                         False])
+        elif op == b"m" and len(args) == 2:
+            path.append([[on_page(cm, float(args[0]), float(args[1]))], False])
+        elif op == b"l" and len(args) == 2 and path:
+            path[-1][0].append(on_page(cm, float(args[0]), float(args[1])))
+        elif op in (b"c", b"v", b"y") and path:
+            path[-1][1] = True
+            nums = [float(a) for a in args]
+            path[-1][0].extend(on_page(cm, nums[i], nums[i + 1]) for i in range(0, len(nums) - 1, 2))
+        elif op in (b"W", b"W*"):
+            clip_pending[0] = op
+        elif op in _PAINT_OPS:
+            subpaths = [(pts, curved, _bbox(pts)) for pts, curved in path if pts]
+            if op in _FILL_OPS and subpaths:
+                rects = [_rectangle(pts, curved) for pts, curved, _box in subpaths]
+                if len(subpaths) == 1:
+                    shown, outline = _clip_to(subpaths[0][2], state["clip"]), ()
+                else:
+                    # Several outlines in one path fill by the winding rule: a
+                    # rectangle inside another is usually a hole, which is how
+                    # a border is drawn. The path itself says which points it
+                    # paints, so it is kept alongside the clips.
+                    everything = [p for pts, _curved, _box in subpaths for p in pts]
+                    shown = _clip_to(_bbox(everything), state["clip"])
+                    outline = ((op in (b"f*", b"B*", b"b*"), [pts for pts, _c, _b in subpaths]),)
+                if shown is not None:
+                    plain = all(r is not None for r in rects)
+                    solid = (plain and opaque()
+                             and shown[2] - shown[0] >= _MIN_COVER and shown[3] - shown[1] >= _MIN_COVER)
+                    layers.append((order[0], shown, "shape", state["fill"] if plain else None, solid,
+                                   state["clips"] + outline))
+            if op in _STROKE_OPS and subpaths:
+                # A thick straight line drawn with a line or marker tool
+                # covers text as surely as a box does.
+                m = _matmul(cm, env["base"])
+                scale = (abs(m[0] * m[3] - m[1] * m[2]) ** 0.5) or 1.0
+                half = state["width"] * scale / 2
+                if 2 * half >= _MARKER_WIDTH and opaque(stroke=True):
+                    for pts, curved, _box in subpaths:
+                        if curved or len(pts) != 2:
+                            continue
+                        (x1, y1), (x2, y2) = pts
+                        if abs(y1 - y2) <= 0.5:
+                            box = (min(x1, x2), y1 - half, max(x1, x2), y1 + half)
+                        elif abs(x1 - x2) <= 0.5:
+                            box = (x1 - half, min(y1, y2), x1 + half, max(y1, y2))
+                        else:
+                            continue
+                        shown = _clip_to(box, state["clip"])
+                        if shown is not None:
+                            layers.append((order[0], shown, "shape", state["stroke"], True, state["clips"]))
+            if clip_pending[0]:
+                everything = [p for pts, _curved, _box in subpaths for p in pts]
+                state["clip"] = (_clip_to(_bbox(everything), state["clip"]) if everything else None) or _NOTHING
+                # A rectangle is fully described by the box above. Anything
+                # else keeps its outline: Word shades a table cell's padding
+                # with a rectangle clipped to a frame around the text, and
+                # only the outline shows that the paint never reaches it.
+                if not (len(subpaths) == 1 and _rectangle(subpaths[0][0], subpaths[0][1]) is not None):
+                    state["clips"] = (state["clips"] + ((clip_pending[0] == b"W*", [pts for pts, _c, _b in subpaths]),))[-8:]
+            clip_pending[0] = None
             path.clear()
-        elif op in (b"n", b"S", b"s", b"W", b"W*"):
-            if op != b"W" and op != b"W*":
-                path.clear()
+        elif op == b"sh":
+            # A gradient fills the whole clip region. Its colour isn't known.
+            if state["clip"] is not None and state["clip"] != _NOTHING:
+                layers.append((order[0], state["clip"], "shading", None, False, state["clips"]))
+        elif op == b"INLINE IMAGE":
+            box = _clip_to(_bbox([on_page(cm, 0, 0), on_page(cm, 1, 0), on_page(cm, 0, 1), on_page(cm, 1, 1)]),
+                           state["clip"])
+            if box is not None:
+                layers.append((order[0], box, "image", None, False, state["clips"]))
         elif op == b"Do" and args:
+            started = False
             try:
-                xobj = xobjects[args[0]].get_object()
-                if str(xobj.get("/Subtype")) == "/Image" and "/SMask" not in xobj and state["alpha"] >= 0.99:
-                    box = _bbox([_apply(cm, 0, 0), _apply(cm, 1, 0), _apply(cm, 0, 1), _apply(cm, 1, 1)])
-                    covers.append((order[0], box, "image", "image"))
+                xobj = env["res"]["/XObject"][args[0]].get_object()
+                if str(xobj.get("/Subtype")) == "/Image":
+                    box = _clip_to(_bbox([on_page(cm, 0, 0), on_page(cm, 1, 0), on_page(cm, 0, 1), on_page(cm, 1, 1)]),
+                                   state["clip"])
+                    if box is not None:
+                        see_through = "/SMask" in xobj or "/Mask" in xobj or bool(xobj.get("/ImageMask"))
+                        if see_through or not opaque():
+                            layers.append((order[0], box, "image", None, False, state["clips"]))
+                        else:
+                            look, rgb = _flat_colour(xobj, image_cache)
+                            layers.append((order[0], box, "image" if look == "flat" else "picture", rgb,
+                                           look == "flat", state["clips"]))
+                else:
+                    # pypdf walks into the form next and reports what is
+                    # inside it in the form's own coordinates, until after().
+                    frames.append((env["base"], env["res"], env["floor"], dict(state), len(stack)))
+                    matrix = [float(v) for v in xobj.get("/Matrix", _IDENTITY)]
+                    env["base"] = _matmul(_matmul(matrix, cm), env["base"])
+                    env["res"] = _resource_maps(xobj, fallback=env["res"])
+                    env["floor"] = len(stack)
+                    path.clear()
+                    clip_pending[0] = None
+                    started = True
+                    bbox = [float(v) for v in xobj.get("/BBox", [])]
+                    if len(bbox) == 4:
+                        corners = [_apply(env["base"], bbox[0], bbox[1]), _apply(env["base"], bbox[2], bbox[1]),
+                                   _apply(env["base"], bbox[2], bbox[3]), _apply(env["base"], bbox[0], bbox[3])]
+                        state["clip"] = _clip_to(_bbox(corners), state["clip"]) or _NOTHING
             except Exception:
                 pass
+            entered.append(started)
+
+    def after(op, args, cm, tm):
+        if op in _SHOW_OPS:
+            # Recorded here, not in before(): pypdf may hand the text of the
+            # previous operator to on_text while it processes this one.
+            #
+            # Each operator starts where the file put it (tm), which is exact.
+            # What it shows is kept as a run of character-code counts and, for
+            # TJ, the kerning between them, so on_text can lay the characters
+            # out from that start instead of guessing along a whole line.
+            operand = args[-1] if args else b""
+            run = []
+            for item in (operand if isinstance(operand, list) else [operand]):
+                if hasattr(item, "__float__") and not isinstance(item, (str, bytes)):
+                    run.append(("kern", float(item)))
+                else:
+                    raw = getattr(item, "original_bytes", item)
+                    run.append(("codes", len(raw)))
+            if state["mode"] >= 4:
+                state["lettering"] = True
+            anchored = op in (b"Tj", b"TJ")     # ' and " move to the next line first
+            shows.append((order[0], state["fill"], state["mode"], state["tc"], state["tw"], state["tz"],
+                          list(tm) if anchored else None, run))
+        elif op == b"Do" and entered and entered.pop() and frames:
+            env["base"], env["res"], env["floor"], saved, depth = frames.pop()
+            del stack[depth:]
+            state.clear()
+            state.update(saved)
+            path.clear()
+            clip_pending[0] = None
 
     def on_text(text, cm, tm, font_dict, font_size):
+        shown, shows[:] = shows[:], []
         text = text.rstrip("\n")
         if not text.strip():
             return
         order[0] += 1
-        m = _matmul(tm, cm)
-        scale_y = (m[2] ** 2 + m[3] ** 2) ** 0.5 or 1.0
+        if not shown:
+            shown = [(order[0], state["fill"], state["mode"], state["tc"], state["tw"], state["tz"], None, [])]
+        first = shown[0][0]
+        colours = {s[1] for s in shown}
+        modes = {s[2] for s in shown}
+        # Modes 1 and 5 only outline the glyphs, in the stroke colour, which
+        # isn't tracked; text in several colours has no single answer either.
+        colour = shown[0][1] if len(colours) == 1 and not modes & {1, 5} else None
+        invisible = modes <= {3, 7}
         size = float(font_size or 12)
-        adv = size * _CHAR_WIDTH_EM
-        mid = size * 0.35              # sample at roughly mid x-height
-        points = [_apply(m, (i + 0.5) * adv / 1.0, mid) for i in range(len(text))]
-        texts.append((order[0], text, points, size * scale_y))
+        widths = _char_widths(font_dict, width_cache)
+        two_byte = False
+        try:
+            two_byte = str(font_dict.get("/Subtype")) == "/Type0"
+        except Exception:
+            pass
 
-    page.extract_text(visitor_operand_before=before, visitor_text=on_text)
-    return texts, covers
+        def advance(ch):
+            if widths is not None:
+                w = widths[0].get(ch)
+                return (w if w else widths[1] if ch == " " else 500.0) / 1000.0 * size
+            return size * _CHAR_WIDTH_EM
+
+        # `text` is what the operators in `shown` drew, in order, plus any
+        # spaces and line breaks pypdf put between them. Walk both together.
+        total = sum(n // 2 if two_byte else n for s in shown for kind, n in s[7] if kind == "codes")
+        spare = len(text) - total
+        points, i = [], 0
+        m, x, tc, tw, tz = _matmul(_matmul(tm, cm), env["base"]), 0.0, shown[0][3], shown[0][4], shown[0][5]
+
+        def place(count):
+            nonlocal i, x
+            while count > 0 and i < len(text):
+                w = advance(text[i])
+                points.append(_apply(m, x + w * tz / 2, size * 0.35))   # the middle of the glyph, about half-way up
+                x += (w + tc + (tw if text[i] == " " else 0.0)) * tz
+                i += 1
+                count -= 1
+
+        def added_space():
+            nonlocal i, spare
+            if spare > 0 and i < len(text) and text[i].isspace():
+                points.append(_apply(m, x, size * 0.35))
+                i += 1
+                spare -= 1
+
+        for _order, _fill, _mode, tc, tw, tz, start, run in shown:
+            if start is not None:
+                added_space()
+                m, x = _matmul(_matmul(start, cm), env["base"]), 0.0
+            for kind, n in run:
+                if kind == "kern":
+                    x -= n / 1000.0 * size * tz
+                    added_space()
+                else:
+                    place(n // 2 if two_byte else n)
+        place(len(text) - i)          # anything left over follows on from the last operator
+        height = size * ((m[2] ** 2 + m[3] ** 2) ** 0.5 or 1.0)
+        texts.append((first, text, points, colour, invisible, height))
+
+    extracted = page.extract_text(visitor_operand_before=before, visitor_operand_after=after, visitor_text=on_text)
+    return texts, layers, extracted or ""
 
 
-def _hidden_spans(text, points, boxes):
-    """Return the runs of characters whose sample points fall inside any box,
-    widened to whole words so a report reads 'SECRET-123' not 'CRET-12'."""
-    hidden = [any(_inside(b, x, y) for b in boxes) for (x, y) in points]
-    if sum(hidden) < max(2, int(len(text) * 0.1)):
+def _spans(text, hidden):
+    """The hidden runs of `text`, widened to whole words so a report reads
+    'SECRET-123' and not 'CRET-12'. `hidden` has one flag per character.
+
+    Runs with no letter or digit in them are dropped: a box over a space or a
+    comma hides nothing. So is a lone hidden character in a longer piece of
+    text, which is far more often a glyph that strayed under an edge than a
+    one-letter redaction."""
+    meaningful = [h and ch.isalnum() for ch, h in zip(text, hidden)]
+    count = sum(meaningful)
+    if count == 0 or (count == 1 and sum(ch.isalnum() for ch in text) > 1):
         return []
     spans, i = [], 0
     while i < len(text):
@@ -1135,17 +1576,143 @@ def _hidden_spans(text, points, boxes):
             j = i
             while j < len(text) and hidden[j]:
                 j += 1
+            keep, after = any(meaningful[i:j]), j
+            # Widen from the run's first and last real characters. A run that
+            # ends on a space must not reach into the word after it.
+            while i < j and text[i].isspace():
+                i += 1
+            while j > i and text[j - 1].isspace():
+                j -= 1
             while i > 0 and not text[i - 1].isspace():
                 i -= 1
             while j < len(text) and not text[j].isspace():
                 j += 1
             span = text[i:j].strip()
-            if span and (not spans or spans[-1] != span):
+            if keep and span and (not spans or spans[-1] != span):
                 spans.append(span)
-            i = j
+            i = max(j, after)
         else:
             i += 1
     return spans
+
+
+def _is_label(span):
+    """Whether hidden text is only a redaction tool's own marking: a label
+    such as "Redacted" or "Privileged", or a run of one repeated character
+    such as XXXXXXXX."""
+    rest = "".join(ch for ch in _LABEL_WORDS.sub("", span) if ch.isalnum()).lower()
+    return not rest or (len(rest) > 1 and len(set(rest)) == 1)
+
+
+def _is_date(span):
+    return bool(_DATE.fullmatch(span.strip(" \t.,;:()[]")))
+
+
+def _where(points, flags, height):
+    """The box around the flagged characters, in page coordinates (points,
+    origin at the bottom left), rounded for the report."""
+    hit = [p for p, flag in zip(points, flags) if flag]
+    if not hit:
+        return None
+    box = _bbox(hit)
+    return [round(box[0] - 0.3 * height, 1), round(box[1] - 0.45 * height, 1),
+            round(box[2] + 0.3 * height, 1), round(box[3] + 0.55 * height, 1)]
+
+
+def _shown_on_top(texts, covers, after):
+    """The text drawn on top of the layers that hide something, run together
+    without spaces, in the order it is painted."""
+    out = []
+    for order, text, points, _colour, invisible, _height in texts:
+        if order <= after or invisible or not points:
+            continue
+        on_top = sum(1 for x, y in points if any(_covers(layer, x, y) for layer in covers))
+        if on_top * 2 >= len(points):
+            out.append("".join(text.split()))
+    return "".join(out)
+
+
+def _text_findings(texts, layers, page_no):
+    """Findings for text under an opaque layer, or in the colour of the box
+    behind it. Also returns whether the page has text behind a picture,
+    which is how a scan with OCR is built and is reported as a note."""
+    findings, behind_picture = [], False
+    for t_order, text, points, colour, invisible, height in texts:
+        if invisible or _UNDECODED.fullmatch(text.strip()):
+            continue        # the second is glyph names: text that couldn't be decoded, at positions that mean nothing
+        box = _bbox(points)
+        near = [layer for layer in layers
+                if layer[1][0] <= box[2] and layer[1][2] >= box[0] and layer[1][1] <= box[3] and layer[1][3] >= box[1]]
+        if not near:
+            continue
+        covered, camouflaged, covers, under_names = [], [], {}, set()
+        for x, y in points:
+            over = [layer for layer in near if layer[0] > t_order and _covers(layer, x, y)]
+            if any(layer[2] == "picture" or (layer[2] == "image" and not layer[4]) for layer in over):
+                # A picture, or an image with see-through parts such as a
+                # stencil of lettering, lies over this text. Whatever flat
+                # patch is under it is that picture's background, and the
+                # text is most likely what the picture shows.
+                behind_picture = True
+                over = []
+            over = [layer for layer in over if layer[4]]
+            covered.append(bool(over))
+            covers.update((layer[0], layer) for layer in over)
+            behind = None
+            if not over and colour is not None:
+                for layer in near:
+                    if layer[0] < t_order and (behind is None or layer[0] > behind[0]) and _covers(layer, x, y):
+                        behind = layer
+            same = (behind is not None and behind[4] and _same_colour(colour, behind[3]))
+            camouflaged.append(same)
+            if same:
+                under_names.add(_color_name(behind[3]))
+        spans = [span for span in _spans(text, covered) if not _is_label(span)]
+        if spans:
+            # Words that are drawn again on top of whatever hides them aren't
+            # hidden: a title with a shadow, or a chart label that the chart
+            # program sets once, blanks out and sets again.
+            shown = _shown_on_top(texts, covers.values(), min(covers))
+            spans = [span for span in spans if "".join(span.split()) not in shown]
+        if spans:
+            names = sorted({"an image" if layer[2] == "image" else
+                            {"black": "a black shape", "white": "a white shape", "coloured": "a coloured shape"}
+                            .get(_color_name(layer[3]), "a shape") for layer in covers.values()})
+            findings.append({"kind": "covered_text", "page": page_no, "text": " ... ".join(spans), "_spans": spans,
+                             "box": _where(points, covered, height),
+                             "detail": f"Drawn over by {', '.join(names)} but still in the file: "
+                                       "it can be selected, copied and searched."})
+        spans = [span for span in _spans(text, camouflaged) if not _is_label(span)]
+        if spans:
+            how = (f"Written in {min(under_names)} on a {min(under_names)} box"
+                   if under_names <= {"black"} or under_names <= {"white"}
+                   else "Written in the same colour as the box behind it")
+            findings.append({"kind": "same_colour_text", "page": page_no, "text": " ... ".join(spans), "_spans": spans,
+                             "box": _where(points, camouflaged, height),
+                             "detail": f"{how}, so it can't be seen, but it is still in the file: "
+                                       "it can be selected, copied and searched."})
+    return findings, behind_picture
+
+
+def _without_date_stamps(findings):
+    """Some redaction tools stamp a date inside every box they draw. A date
+    hidden under one box may be a date of birth and is reported; the same
+    date under three or more boxes is the stamp."""
+    seen = {}
+    for f in findings:
+        spans = f.get("_spans")
+        if spans and all(_is_date(span) for span in spans):
+            for span in spans:
+                key = span.strip(" \t.,;:()[]")
+                seen[key] = seen.get(key, 0) + 1
+    stamps = {date for date, count in seen.items() if count >= _STAMP_REPEATS}
+    kept = []
+    for f in findings:
+        spans = f.pop("_spans", None)
+        if spans and all(_is_date(span) and span.strip(" \t.,;:()[]") in stamps for span in spans):
+            continue
+        kept.append(f)
+    return kept
 
 
 def _annotation_findings(page, texts, page_no):
@@ -1159,28 +1726,69 @@ def _annotation_findings(page, texts, page_no):
             sub = str(a.get("/Subtype"))
             rect = [float(v) for v in a.get("/Rect", [0, 0, 0, 0])]
             box = (min(rect[0], rect[2]), min(rect[1], rect[3]), max(rect[0], rect[2]), max(rect[1], rect[3]))
-            colour = _to_rgb(a.get("/IC") or a.get("/C") or [])
+            interior = _to_rgb(a.get("/IC") or [])
+            colour = interior or _to_rgb(a.get("/C") or [])
             opaque = float(a.get("/CA", 1)) >= 0.99
+            shown = not int(a.get("/F", 0)) & (2 | 32)      # not Hidden, not NoView
         except Exception:
             continue
+        spans = []
+        for _order, text, points, _colour, invisible, _height in texts:
+            if not invisible:
+                spans += _spans(text, [_inside(box, x, y) for x, y in points])
+        name = sub[1:].lower()
         if sub == "/Redact":
             kind, detail = "unapplied_redaction", "A redaction was marked here but never applied, so the text underneath is still in the file."
-        elif sub in ("/Square", "/Highlight", "/Polygon", "/FreeText") and opaque and _color_name(colour) == "black":
-            kind, detail = "unapplied_redaction", f"A black {sub[1:].lower()} annotation is drawn over this text; the text underneath is still in the file."
+        elif sub in ("/Square", "/Highlight", "/Polygon", "/FreeText") and opaque and shown and _color_name(colour) == "black":
+            kind, detail = "unapplied_redaction", f"A black {name} annotation is drawn over this text; the text underneath is still in the file."
+        elif sub in ("/Square", "/Polygon") and opaque and shown and interior is not None and spans:
+            # White-out done with a filled shape annotation: the annotation can
+            # be moved or deleted, and the text was never touched.
+            kind, detail = "unapplied_redaction", (f"A {_color_name(interior)} {name} annotation is drawn over this text; "
+                                                   "the text underneath is still in the file.")
         else:
             continue
-        spans = []
-        for _order, text, points, _size in texts:
-            spans += _hidden_spans(text, points, [box])
         findings.append({"kind": kind, "page": page_no, "text": " ... ".join(spans) if spans else "",
-                         "detail": detail})
+                         "box": [round(v, 1) for v in box], "detail": detail})
     return findings
 
 
-def _earlier_revision_findings(buf, final_words):
+def _words(text):
+    """The words of a text, keyed by their letters and digits alone, so the
+    same word compares equal however the extractor split or punctuated it.
+    The value is the word as written, for the report."""
+    out = {}
+    for raw in text.split():
+        key = "".join(ch for ch in raw.lower() if ch.isalnum())
+        if len(key) >= 3:
+            out.setdefault(key, raw)
+    return out
+
+
+def _letters(text):
+    """How many of each letter and digit a text has."""
+    counts = {}
+    for ch in text.lower():
+        if ch.isalnum():
+            counts[ch] = counts.get(ch, 0) + 1
+    return counts
+
+
+def _earlier_revision_findings(buf, final_pages):
     """Incremental saves append to a file rather than rewriting it, so every
     earlier version stays inside. Re-read each one and report words that were
-    removed in a later version."""
+    removed in a later version.
+
+    Extraction splits, hyphenates and orders the same page differently from
+    one version to the next, especially after a later save re-encodes its
+    fonts. So both versions are read the same way and compared as bare
+    letters and digits, and a word only counts as removed if:
+
+      - it appears nowhere in the final text, even inside a longer word, and
+      - the page's letters and digits really changed. When the two versions
+        of a page have the same ones in a different order, nothing was
+        removed.
+    """
     ends, start = [], 0
     while True:
         i = buf.find(b"%%EOF", start)
@@ -1188,13 +1796,24 @@ def _earlier_revision_findings(buf, final_words):
             break
         ends.append(i + 5)
         start = i + 5
+    if len(ends) < 2:
+        return []
+    final_text = " ".join(final_pages)
+    final_words = _words(final_text)
+    final_run = "".join(ch for ch in final_text.lower() if ch.isalnum())
     findings = []
     for rev, end in enumerate(ends[:-1], start=1):
         try:
             old = PdfReader(io.BytesIO(buf[:end]), strict=False)
+            same_pages = len(old.pages) == len(final_pages)
             for page_no, pg in enumerate(old.pages, start=1):
-                words = {w for w in (pg.extract_text() or "").split() if len(w) >= 3}
-                gone = sorted(words - final_words)
+                text = pg.extract_text() or ""
+                gone = sorted(raw for key, raw in _words(text).items()
+                              if key not in final_words and key not in final_run)
+                if gone and same_pages:
+                    was, now = _letters(text), _letters(final_pages[page_no - 1])
+                    if sum(abs(was.get(ch, 0) - now.get(ch, 0)) for ch in set(was) | set(now)) < 3:
+                        gone = []
                 if gone:
                     findings.append({"kind": "earlier_revision", "page": page_no, "text": " ".join(gone[:40]),
                                      "detail": f"Present in saved version {rev} of {len(ends)}, removed later, but still in the file."})
@@ -1210,34 +1829,24 @@ def process_check_redaction(js_buf, status_id="", password=""):
     buf = bytes(_ensure_py(js_buf))
     reader = _open_reader(buf, password)
     total = max(len(reader.pages), 1)
-    findings, final_words, invisible_pages = [], set(), []
+    findings, final_text, invisible_pages = [], [], []
 
     for page_no, page in enumerate(reader.pages, start=1):
         _post_progress(status_id, int(page_no / total * 80), f"Checking page {page_no} of {total}...")
+        final_text.append("")
         try:
-            texts, covers = _page_paint_events(page)
+            texts, layers, final_text[-1] = _page_paint_events(page)
         except Exception:
             continue
-        for order, text, points, _size in texts:
-            final_words |= {w for w in text.split() if len(w) >= 3}
-            later = [(box, kind, colour) for (c_order, box, kind, colour) in covers if c_order > order]
-            if not later:
-                continue
-            spans = _hidden_spans(text, points, [b for b, _k, _c in later])
-            if spans:
-                kinds = sorted({f"{c} {k}" if k == "shape" else "image" for _b, k, c in later})
-                findings.append({"kind": "covered_text", "page": page_no, "text": " ... ".join(spans),
-                                 "detail": f"Drawn over by a {', '.join(kinds)} but still in the file: it can be selected, copied and searched."})
+        found, behind_picture = _text_findings(texts, layers, page_no)
+        findings += found
         findings += _annotation_findings(page, texts, page_no)
-        try:
-            content = page.get_contents()
-            if content is not None and b"3 Tr" in content.get_data():
-                invisible_pages.append(page_no)
-        except Exception:
-            pass
+        if behind_picture or any(t[4] for t in texts):
+            invisible_pages.append(page_no)
 
+    findings = _without_date_stamps(findings)
     _post_progress(status_id, 90, "Checking earlier saved versions...")
-    findings += _earlier_revision_findings(buf, final_words)
+    findings += _earlier_revision_findings(buf, final_text)
 
     meta = {}
     try:
@@ -1257,8 +1866,10 @@ def process_check_redaction(js_buf, status_id="", password=""):
         "limitations": [
             "Text that was never in the file as text, such as a scanned image with a black bar burned into it, "
             "can't be checked this way; its pixels are simply gone or simply there.",
-            "Positions are estimated from average character widths, so a reported phrase can include a neighbouring "
-            "word or miss one at the very edge of a box.",
+            "Text behind a picture, which is how a scan with OCR is built, is noted rather than reported: the "
+            "checker can't see what the picture shows.",
+            "Positions are worked out from each font's character widths, so a reported phrase can include a "
+            "neighbouring word or miss one at the very edge of a box.",
         ],
     }
     _post_progress(status_id, 99, "Done.")

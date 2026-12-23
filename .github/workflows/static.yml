@@ -151,7 +151,7 @@ jobs:
     # running on the actual WebAssembly builds of its libraries.
     runs-on: self-hosted
     container:
-      image: mcr.microsoft.com/playwright/python:v1.64.1-noble
+      image: mcr.microsoft.com/playwright/python:v1.65.2-noble
     timeout-minutes: 25
     env:
       # The image's system Python is externally managed; this throwaway
@@ -328,10 +328,50 @@ jobs:
           find "${RUNNER_TEMP:?}" -mindepth 1 -maxdepth 1 -user 0 \
             \( -name 'nilpdf-*' -o -newer "${GITHUB_EVENT_PATH:?}" \) -exec rm -rf {} +
 
+  accuracy:
+    name: Checker accuracy (real documents)
+    # The unit tests prove the checker handles the structures we know about.
+    # This runs it on real court filings with known answers: the test files of
+    # Free Law Project's x-ray, fetched at the commit our labels are for. It
+    # fails if a bad redaction is missed or a clean file is flagged.
+    # scripts/evaluate_checker.py has the labels and says where they come from.
+    runs-on: self-hosted
+    container:
+      image: python:3.14-slim
+    timeout-minutes: 15
+    steps:
+      - name: Install git
+        run: apt-get update -qq && apt-get install -y --no-install-recommends -qq git ca-certificates >/dev/null
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Fetch x-ray's test files at the pinned commit
+        # A commit ID names exact content, so what is fetched can't change.
+        # The folder's name lets the last step clear it from the runner.
+        run: |
+          commit=$(sed -nE 's/^XRAY_COMMIT = "([0-9a-f]{40})"$/\1/p' scripts/evaluate_checker.py)
+          test -n "$commit"
+          git init -q "$RUNNER_TEMP/nilpdf-xray"
+          git -C "$RUNNER_TEMP/nilpdf-xray" fetch -q --depth=1 https://github.com/freelawproject/x-ray.git "$commit"
+          git -C "$RUNNER_TEMP/nilpdf-xray" checkout -q FETCH_HEAD
+
+      - name: Install the PDF library
+        run: pip install --quiet "$(grep -E '^pypdf==' requirements.txt)"
+
+      - name: Every bad redaction found, no clean file flagged
+        run: python3 scripts/evaluate_checker.py --labelled "$RUNNER_TEMP/nilpdf-xray/tests/assets"
+
+      - name: Free the runner's disk space
+        if: always()
+        run: |
+          find "${GITHUB_WORKSPACE:?}" -mindepth 1 -delete
+          find "${RUNNER_TEMP:?}" -mindepth 1 -maxdepth 1 -user 0 \
+            \( -name 'nilpdf-*' -o -newer "${GITHUB_EVENT_PATH:?}" \) -exec rm -rf {} +
+
   deploy:
     name: Deploy to GitHub Pages
     # Every check has to pass before anything reaches nilpdf.com.
-    needs: [lint, test, compat, e2e, action]
+    needs: [lint, test, compat, e2e, action, accuracy]
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     permissions:
       contents: read

@@ -10,7 +10,7 @@ were, on the machine running the code.
 import json as _json
 import os as _os
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = ["check_redaction", "__version__"]
 
@@ -23,10 +23,13 @@ def check_redaction(source, password=""):
 
     - ``hidden_text_found``: True if anything was found
     - ``findings``: a list of dicts with ``kind`` (``covered_text``,
-      ``unapplied_redaction`` or ``earlier_revision``), ``page``, ``text``
-      and ``detail``
+      ``same_colour_text``, ``unapplied_redaction`` or ``earlier_revision``),
+      ``page``, ``text`` and ``detail``. Findings on the page also have
+      ``box``: where the hidden text is, as ``[x0, y0, x1, y1]`` in points
+      from the bottom-left corner
     - ``metadata``: document properties, which can also reveal information
-    - ``invisible_text_pages``: pages with an invisible (typically OCR) text layer
+    - ``invisible_text_pages``: pages with a text layer that can't be seen:
+      invisible text, or text behind a picture (typically a scan with OCR)
     - ``pages`` and ``limitations``
 
     Raises ``ValueError`` for a wrong or missing password, and pypdf's errors

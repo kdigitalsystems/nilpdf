@@ -222,6 +222,27 @@ class TestLandingPageAnswers(unittest.TestCase):
                 self.assertIn(fragment, headings)
 
 
+class TestFindingKinds(unittest.TestCase):
+    def test_every_kind_of_finding_has_a_label_everywhere_it_is_shown(self):
+        """The engine names each finding's kind. The command line, the GitHub
+        Action (which uses the command line's labels) and the page each turn
+        that into words. A kind without a label shows up as a raw identifier
+        such as same_colour_text."""
+        engine = read("core/pdf_engine.py")
+        produced = set(re.findall(r'"kind": "(\w+)"', engine)) | set(re.findall(r'kind, detail = "(\w+)"', engine))
+        self.assertGreaterEqual(produced, {"covered_text", "same_colour_text", "unapplied_redaction", "earlier_revision"})
+        cli = read("python/nilpdf/cli.py")
+        labels = set(re.findall(r'^    "(\w+)": "', cli[cli.index("KIND_LABELS = {"):cli.index("}", cli.index("KIND_LABELS = {"))], re.M))
+        app = read("assets/js/app.js")
+        shown = set(re.findall(r"^\s+(\w+):\s+'", app[app.index("const KIND = {"):app.index("};", app.index("const KIND = {"))], re.M))
+        docs = read("python/README.md")
+        for kind in sorted(produced):
+            with self.subTest(kind=kind):
+                self.assertIn(kind, labels, "no label in python/nilpdf/cli.py")
+                self.assertIn(kind, shown, "no label in assets/js/app.js")
+                self.assertIn(f"`{kind}`", docs, "not documented in python/README.md")
+
+
 class TestBrowserDependencyPins(unittest.TestCase):
     """The versions CI tests must be the versions the browser installs.
 

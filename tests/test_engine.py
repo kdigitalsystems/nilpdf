@@ -1095,6 +1095,85 @@ def with_annotation(data, subtype, **extra):
     return out.getvalue()
 
 
+def make_drawn_pdf(content, xobjects=None, ext_gstates=None, annots=None, size=(400, 300)):
+    """A one-page PDF whose drawing instructions are written out by hand, for
+    the structures real programs produce and reportlab won't: clips shaped
+    like frames, borders drawn as nested rectangles, text used as a stencil.
+
+    The page has one font, /F1 (Helvetica). `xobjects` and `ext_gstates` map
+    resource names to dictionaries; `annots` is a list of annotation
+    dictionaries."""
+    from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject
+
+    def named(mapping, writer):
+        return DictionaryObject({NameObject(k): writer._add_object(v) for k, v in mapping.items()})
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(*size)
+    font = DictionaryObject({NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),
+                             NameObject("/BaseFont"): NameObject("/Helvetica"),
+                             NameObject("/Encoding"): NameObject("/WinAnsiEncoding")})
+    resources = DictionaryObject({NameObject("/Font"): named({"/F1": font}, writer)})
+    if xobjects:
+        resources[NameObject("/XObject")] = named(xobjects, writer)
+    if ext_gstates:
+        resources[NameObject("/ExtGState")] = named(ext_gstates, writer)
+    page[NameObject("/Resources")] = resources
+    stream = DecodedStreamObject()
+    stream.set_data(content.encode("latin-1"))
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    if annots:
+        page[NameObject("/Annots")] = ArrayObject(writer._add_object(a) for a in annots)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def pdf_dict(**entries):
+    """A PDF dictionary from keyword arguments: Subtype="/Square" becomes
+    /Subtype /Square, and lists become arrays of numbers."""
+    from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, NameObject, NumberObject, TextStringObject
+    out = DictionaryObject()
+    for key, value in entries.items():
+        if isinstance(value, str) and value.startswith("/"):
+            value = NameObject(value)
+        elif isinstance(value, str):
+            value = TextStringObject(value)
+        elif isinstance(value, (list, tuple)):
+            value = ArrayObject(FloatObject(v) for v in value)
+        elif isinstance(value, int):
+            value = NumberObject(value)
+        elif isinstance(value, float):
+            value = FloatObject(value)
+        out[NameObject("/" + key)] = value
+    return out
+
+
+def form_xobject(content, bbox=(0, 0, 200, 50), ext_gstates=None):
+    """A form XObject with its own resources: the font /F1, and any graphics
+    states given."""
+    from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, FloatObject, NameObject
+    form = DecodedStreamObject()
+    form.set_data(content.encode("latin-1"))
+    form[NameObject("/Type")] = NameObject("/XObject")
+    form[NameObject("/Subtype")] = NameObject("/Form")
+    form[NameObject("/BBox")] = ArrayObject(FloatObject(v) for v in bbox)
+    font = pdf_dict(Type="/Font", Subtype="/Type1", BaseFont="/Helvetica", Encoding="/WinAnsiEncoding")
+    resources = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})})
+    if ext_gstates:
+        resources[NameObject("/ExtGState")] = DictionaryObject({NameObject(k): v for k, v in ext_gstates.items()})
+    form[NameObject("/Resources")] = resources
+    return form
+
+
+# The line every hand-drawn page starts from: a label, then the secret in its
+# own piece of text at x=100, so a test knows exactly where it is. In 12 pt
+# Helvetica, SECRET runs from x=100 to about x=228.
+LABEL = "BT /F1 12 Tf 40 200 Td (Name:) Tj ET "
+HIDDEN = "BT /F1 12 Tf 100 200 Td (" + SECRET + ") Tj ET "
+OVER_SECRET = "95 195 140 20 re "          # a rectangle that covers the secret and nothing else
+
+
 class TestCheckRedaction(unittest.TestCase):
     """The checker must catch every way text survives under a "redaction", and
     must not cry wolf at ordinary layouts. A false all-clear is the worst
@@ -1212,3 +1291,324 @@ class TestCheckRedaction(unittest.TestCase):
         """The checker only reads; its output is a JSON report, not a PDF."""
         out = process_check_redaction(make_line_pdf(draw=box(0, 0, 0)))
         self.assertFalse(out.startswith(b"%PDF"))
+
+
+class TestCheckRedactionOnRealStructures(unittest.TestCase):
+    """Each case here is a structure found in real documents that the checker
+    once got wrong: a missed redaction from Free Law Project's x-ray test
+    files, or an ordinary government PDF it flagged. scripts/evaluate_checker.py
+    runs the real files; these pin down the cause of each in a few lines."""
+
+    def check_drawn(self, content, **parts):
+        return check(make_drawn_pdf(content, **parts))
+
+    def assert_hidden(self, report, kind, text=SECRET):
+        found = [f for f in report["findings"] if f["kind"] == kind and text in f["text"]]
+        self.assertTrue(found, f"expected {kind} with {text!r}, got {report['findings']}")
+        return found[0]
+
+    def assert_clean(self, report):
+        self.assertFalse(report["hidden_text_found"], report["findings"])
+
+    # ---- text in the colour of the box behind it ----
+
+    def test_black_text_on_a_black_box_is_found(self):
+        """What "highlighting in black" in a word processor produces: the box
+        is drawn first and the text on top of it, both black. Paint order
+        says the text is on top; the eye says there is nothing there."""
+        f = self.assert_hidden(self.check_drawn(LABEL + "0 g " + OVER_SECRET + "f " + HIDDEN), "same_colour_text")
+        self.assertIn("black on a black box", f["detail"])
+
+    def test_white_text_on_a_white_box_is_found(self):
+        f = self.assert_hidden(self.check_drawn(LABEL + "1 g " + OVER_SECRET + "f 1 g " + HIDDEN), "same_colour_text")
+        self.assertIn("white on a white box", f["detail"])
+
+    def test_readable_text_on_a_box_is_clean(self):
+        for label, content in {
+            "white on black": "0 g " + OVER_SECRET + "f 1 g " + HIDDEN,
+            "black on yellow": "1 1 0 rg " + OVER_SECRET + "f 0 g " + HIDDEN,
+            "black on dark grey": "0.3 g " + OVER_SECRET + "f 0 g " + HIDDEN,
+            "black on a black box that was whited out first": "0 g " + OVER_SECRET + "f 1 g " + OVER_SECRET + "f 0 g " + HIDDEN,
+            "black on a hatched box": "/Pattern cs /P1 scn " + OVER_SECRET + "f 0 g " + HIDDEN,
+        }.items():
+            with self.subTest(case=label):
+                self.assert_clean(self.check_drawn(LABEL + content))
+
+    def test_the_finding_says_where_it_is(self):
+        f = self.assert_hidden(self.check_drawn(LABEL + "0 g " + OVER_SECRET + "f " + HIDDEN), "same_colour_text")
+        x0, y0, x1, y1 = f["box"]
+        self.assertTrue(90 < x0 < 104 and 190 < y0 < 202, f["box"])
+        self.assertTrue(215 < x1 < 240 and 205 < y1 < 215, f["box"])
+
+    # ---- clipping ----
+
+    def test_a_shape_clipped_away_from_the_text_is_clean(self):
+        """A web page printed to PDF is one page-sized rectangle, clipped to
+        the printable area. It doesn't cover the header above that area."""
+        clipped = "q 0 0 400 150 re W n 1 g 0 0 400 300 re f Q "
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + clipped))
+        self.assert_hidden(self.check_drawn(LABEL + HIDDEN + "1 g 0 0 400 300 re f "), "covered_text")
+
+    def test_a_shape_clipped_onto_the_text_is_found(self):
+        self.assert_hidden(self.check_drawn(LABEL + HIDDEN + "q 90 190 150 30 re W n 0 g 0 0 400 300 re f Q "), "covered_text")
+
+    def test_word_table_shading_is_clean(self):
+        """Word paints a cell's padding as one rectangle the size of the cell,
+        clipped to a frame around the text. Only the frame's outline shows
+        that the paint never touches the text."""
+        frame = "q 90 190 m 90 220 l 240 220 l 240 190 l 236 190 l 236 216 l 94 216 l 94 190 l h W* n "
+        self.assert_clean(self.check_drawn(LABEL + "0.9 g 94 190 142 26 re f 0 g " + HIDDEN
+                                           + frame + "0.9 g 90 190 150 30 re f Q "))
+
+    # ---- fill rules ----
+
+    def test_a_border_drawn_as_nested_rectangles_is_clean(self):
+        """A double border is four rectangles in one path, alternately
+        clockwise and anticlockwise. The winding rule fills two thin rings
+        and leaves the middle, where the text is, alone."""
+        border = ("0 g 90 190 150 30 re 91 219 148 -28 re 92 192 146 26 re 93 217 144 -24 re f ")
+        self.assert_clean(self.check_drawn(LABEL + border + "0 g " + HIDDEN))
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + border))
+
+    def test_an_even_odd_frame_is_clean_and_a_filled_one_is_found(self):
+        two = "90 190 150 30 re 94 194 142 22 re "
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + "0 g " + two + "f* "))
+        # Both drawn the same way round and filled by the winding rule: solid.
+        self.assert_hidden(self.check_drawn(LABEL + HIDDEN + "0 g " + two + "f "), "covered_text")
+
+    # ---- form XObjects ----
+
+    def test_a_box_inside_a_form_is_placed_where_the_form_is_drawn(self):
+        """Flattened annotations arrive as a form: a fragment with its own
+        coordinates, put on the page by the matrix in force at the time."""
+        box = {"/Fm0": form_xobject("0 g 0 0 140 20 re f")}
+        self.assert_hidden(self.check_drawn(LABEL + HIDDEN + "q 1 0 0 1 95 195 cm /Fm0 Do Q ", xobjects=box), "covered_text")
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + "q 1 0 0 1 95 40 cm /Fm0 Do Q ", xobjects=box))
+        # Read in the form's own coordinates, the box would sit at the page's corner.
+        self.assert_clean(self.check_drawn("BT /F1 12 Tf 5 5 Td (" + SECRET + ") Tj ET q 1 0 0 1 95 195 cm /Fm0 Do Q ", xobjects=box))
+
+    def test_text_inside_a_form_is_placed_too(self):
+        text = {"/Fm0": form_xobject("BT /F1 12 Tf 5 5 Td (" + SECRET + ") Tj ET")}
+        self.assert_hidden(self.check_drawn("q 1 0 0 1 95 195 cm /Fm0 Do Q 0 g " + OVER_SECRET + "f ", xobjects=text), "covered_text")
+        self.assert_clean(self.check_drawn("q 1 0 0 1 95 195 cm /Fm0 Do Q 0 g 0 0 140 20 re f ", xobjects=text))
+
+    def test_a_form_is_clipped_to_its_bounding_box(self):
+        big = {"/Fm0": form_xobject("0 g 0 0 400 300 re f", bbox=(0, 0, 400, 100))}
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + "/Fm0 Do ", xobjects=big))
+
+    def test_graphics_state_set_inside_a_form_does_not_leak_out(self):
+        """The form makes its own little box translucent. That ends with the
+        form: the box drawn after it is as solid as ever."""
+        translucent = {"/GS0": pdf_dict(Type="/ExtGState", ca=0.3)}
+        form = {"/Fm0": form_xobject("/GS0 gs 0 g 0 0 10 10 re f", ext_gstates=translucent)}
+        self.assert_hidden(self.check_drawn(LABEL + HIDDEN + "/Fm0 Do 0 g " + OVER_SECRET + "f ", xobjects=form), "covered_text")
+        # Set on the page itself, the same state does make the box translucent.
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + "/GS0 gs 0 g " + OVER_SECRET + "f ", ext_gstates=translucent))
+        # And a translucent box inside the form hides nothing either.
+        see_through = {"/Fm0": form_xobject("/GS0 gs 0 g 0 0 140 20 re f", ext_gstates=translucent)}
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + "q 1 0 0 1 95 195 cm /Fm0 Do Q ", xobjects=see_through))
+
+    # ---- transparency ----
+
+    def test_blend_modes(self):
+        gs = {"/GS0": pdf_dict(Type="/ExtGState", BM="/Multiply")}
+        # A yellow highlighter multiplies: the text shows through.
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + "/GS0 gs 1 1 0 rg " + OVER_SECRET + "f ", ext_gstates=gs))
+        # Multiplying by black gives black: a black highlighter hides it.
+        self.assert_hidden(self.check_drawn(LABEL + HIDDEN + "/GS0 gs 0 g " + OVER_SECRET + "f ", ext_gstates=gs), "covered_text")
+
+    def test_a_hatching_pattern_over_text_is_clean(self):
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + "/Pattern cs /P1 scn " + OVER_SECRET + "f "))
+
+    def test_lettering_filled_through_a_text_stencil_is_clean(self):
+        """Text mode 7 makes the letters the clip, and what is painted next
+        only fills their shapes. It looks like a box over the text and is
+        in fact a word."""
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + "q BT /F1 12 Tf 7 Tr 100 200 Td (Web) Tj ET 0 g " + OVER_SECRET + "f Q "))
+        # The stencil ends with the saved state: a box after it is a box.
+        self.assert_hidden(self.check_drawn(LABEL + HIDDEN + "q BT /F1 12 Tf 7 Tr 100 200 Td (Web) Tj ET Q 0 g "
+                                            + OVER_SECRET + "f "), "covered_text")
+
+    # ---- what counts as a cover ----
+
+    def test_a_thick_line_over_text_is_found_and_a_rule_is_not(self):
+        marker = "0 G {} w 95 204 m 235 204 l S "
+        self.assert_hidden(self.check_drawn(LABEL + HIDDEN + marker.format(14)), "covered_text")
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + marker.format(1)))
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + "0 G 14 w 95 120 m 235 120 l S "))
+
+    def test_a_curved_shape_is_not_a_cover(self):
+        circle = "0 g 165 150 m 245 150 245 260 165 260 c 85 260 85 150 165 150 c f "
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + circle))
+
+    def test_a_picture_over_text_is_a_note_not_a_finding(self):
+        """Text behind a photograph or a scan is nearly always that picture's
+        own text. It is reported as a text layer, the same as invisible OCR
+        text, because it may still hold words the picture has blacked out."""
+        import random
+        from PIL import Image
+        from reportlab.lib.utils import ImageReader
+        rnd = random.Random(7)
+        photo = Image.new("RGB", (60, 12))
+        photo.putdata([(rnd.randrange(256), rnd.randrange(256), rnd.randrange(256)) for _ in range(60 * 12)])
+        r = check(make_line_pdf(draw=lambda c: c.drawImage(ImageReader(photo), 30, 190, width=250, height=30)))
+        self.assert_clean(r)
+        self.assertEqual(r["invisible_text_pages"], [1])
+        # A patch of one flat colour is a redaction box that happens to be an image.
+        patch = ImageReader(Image.new("RGB", (60, 12), "white"))
+        r = check(make_line_pdf(draw=lambda c: c.drawImage(patch, 30, 190, width=250, height=30)))
+        self.assert_hidden(r, "covered_text")
+        self.assertIn("an image", r["findings"][0]["detail"])
+
+    # ---- hidden, but nothing is hidden ----
+
+    def test_words_drawn_again_on_top_are_clean(self):
+        """A chart program sets a label, blanks it with a white box and sets
+        it again; a title with a shadow is drawn twice. The page shows what
+        the box covers."""
+        again = "BT /F1 14 Tf 98 199 Td (" + SECRET + ") Tj ET "
+        self.assert_clean(self.check_drawn(LABEL + HIDDEN + "1 g " + OVER_SECRET + "f 0 g " + again))
+        # Different words on top is white-out with something typed over it.
+        other = "BT /F1 12 Tf 100 200 Td (see attached) Tj ET "
+        self.assert_hidden(self.check_drawn(LABEL + HIDDEN + "1 g " + OVER_SECRET + "f 0 g " + other), "covered_text")
+
+    def test_a_redaction_tools_own_labels_are_clean(self):
+        for label in ("REDACTED", "Privileged", "Confidential", "FILED UNDER SEAL", "XXXXXXXXXX", "Name Redacted"):
+            with self.subTest(label=label):
+                content = LABEL + "0 g " + OVER_SECRET + "f BT /F1 12 Tf 100 200 Td (" + label + ") Tj ET "
+                self.assert_clean(self.check_drawn(content))
+
+    def test_a_date_stamped_in_every_box_is_clean_but_one_hidden_date_is_found(self):
+        def boxed_date(y, date):
+            return f"0 g 95 {y - 5} 140 20 re f BT /F1 12 Tf 100 {y} Td ({date}) Tj ET "
+        self.assert_clean(self.check_drawn(boxed_date(200, "03/23/2019") + boxed_date(150, "03/23/2019") + boxed_date(100, "03/23/2019")))
+        # One hidden date could be a date of birth.
+        self.assert_hidden(self.check_drawn(boxed_date(200, "03/23/1984")), "same_colour_text", "03/23/1984")
+        # Three different dates aren't a stamp.
+        r = self.check_drawn(boxed_date(200, "03/23/1984") + boxed_date(150, "11/02/1979") + boxed_date(100, "07/14/1991"))
+        self.assertEqual(len(r["findings"]), 3, r["findings"])
+
+    def test_a_box_over_spaces_or_punctuation_is_clean(self):
+        self.assert_clean(self.check_drawn(LABEL + "BT /F1 12 Tf 100 200 Td (a ,  b) Tj ET 0 g 104 195 10 20 re f "))
+
+    # ---- positions ----
+
+    def test_a_box_over_one_word_in_a_line_reports_that_word(self):
+        """One line, three pieces of text placed by the file, with kerning in
+        the first. The box is over the middle piece only. Estimating
+        positions from an average width along the line used to drag
+        neighbouring words into the report, or flag them instead."""
+        line = ("BT /F1 12 Tf 1 0 0 1 40 200 Tm [(The cl) 30 (aimant is)] TJ 1 0 0 1 150 200 Tm (" + SECRET
+                + ") Tj 1 0 0 1 290 200 Tm (of Leeds) Tj ET ")
+        f = self.assert_hidden(self.check_drawn(line + "0 g 146 195 136 20 re f "), "covered_text")
+        self.assertEqual(f["text"], SECRET)
+        f = self.assert_hidden(self.check_drawn(line + "0 g 286 195 60 20 re f "), "covered_text", "of Leeds")
+        self.assertEqual(f["text"], "of Leeds")
+        self.assert_clean(self.check_drawn(line + "0 g 350 195 30 20 re f "))
+
+    def test_kerning_inside_one_piece_of_text_moves_what_follows(self):
+        """A TJ operator can push part of its text a long way along the line,
+        which is how some programs set tabs and columns. The name here is
+        drawn 72 points further right than the label's width suggests."""
+        tabbed = "BT /F1 12 Tf 40 200 Td [(Name:) -6000 (" + SECRET + ")] TJ ET "
+        # "Name:" ends at about x=71, so the secret starts near x=143.
+        f = self.assert_hidden(self.check_drawn(tabbed + "0 g 140 195 130 20 re f "), "covered_text")
+        self.assertEqual(f["text"], SECRET)
+        # A box where the secret would be without the kerning covers nothing.
+        self.assert_clean(self.check_drawn(tabbed + "0 g 74 195 60 20 re f "))
+
+    def test_character_widths_come_from_the_font(self):
+        """Twenty narrow letters and twenty wide ones are far from the same
+        length. A box over where an average would put the end of the narrow
+        word covers nothing."""
+        word = "il" * 10
+        narrow = "BT /F1 12 Tf 40 200 Td (" + word + ") Tj ET "
+        self.assert_clean(self.check_drawn(narrow + "0 g 100 195 60 20 re f "))
+        self.assert_hidden(self.check_drawn(narrow + "0 g 38 195 60 20 re f "), "covered_text", word)
+
+    # ---- annotations ----
+
+    def test_white_out_with_a_square_annotation_is_found(self):
+        """The way a typo gets "corrected": a white square annotation over
+        the words, and new ones typed on top. The annotation can be moved."""
+        square = pdf_dict(Type="/Annot", Subtype="/Square", Rect=[95, 195, 235, 215], IC=[1, 1, 1], C=[1, 1, 1], F=4)
+        r = self.check_drawn(LABEL + HIDDEN, annots=[square])
+        f = self.assert_hidden(r, "unapplied_redaction")
+        self.assertIn("white square annotation", f["detail"])
+
+    def test_annotations_that_hide_nothing_are_clean(self):
+        cases = {
+            "a filled square over empty space": pdf_dict(Type="/Annot", Subtype="/Square", Rect=[95, 40, 235, 60], IC=[1, 1, 1]),
+            "an outline with no fill": pdf_dict(Type="/Annot", Subtype="/Square", Rect=[95, 195, 235, 215], C=[1, 0, 0]),
+            "a translucent square": pdf_dict(Type="/Annot", Subtype="/Square", Rect=[95, 195, 235, 215], IC=[1, 1, 0], CA=0.4),
+            "a hidden annotation": pdf_dict(Type="/Annot", Subtype="/Square", Rect=[95, 195, 235, 215], IC=[1, 1, 1], F=2),
+            "a yellow highlight": pdf_dict(Type="/Annot", Subtype="/Highlight", Rect=[95, 195, 235, 215], C=[1, 1, 0]),
+        }
+        for label, annot in cases.items():
+            with self.subTest(case=label):
+                self.assert_clean(self.check_drawn(LABEL + HIDDEN, annots=[annot]))
+
+    # ---- earlier saved versions ----
+
+    def test_a_page_re_encoded_by_a_later_save_is_clean(self):
+        """A later save often rewrites a page's fonts and content without
+        changing a word. The same text then extracts in different pieces,
+        and nothing was removed."""
+        from pypdf.generic import DecodedStreamObject, NameObject
+        original = make_drawn_pdf("BT /F1 12 Tf 40 200 Td (Stat) Tj 200 0 Td (ement of the claim) Tj ET")
+        writer = PdfWriter(io.BytesIO(original), incremental=True)
+        stream = DecodedStreamObject()
+        stream.set_data(b"BT /F1 12 Tf 40 200 Td (Statement of the claim) Tj ET")
+        writer.pages[0][NameObject("/Contents")] = writer._add_object(stream)
+        out = io.BytesIO()
+        writer.write(out)
+        self.assertGreater(out.getvalue().count(b"%%EOF"), 1)
+        self.assert_clean(check(out.getvalue()))
+
+    def earlier_version(self, first, then):
+        """A file saved twice: `first` is the page's content in the first
+        save, `then` in the second, which is appended to the file."""
+        from pypdf.generic import DecodedStreamObject, NameObject
+        writer = PdfWriter(io.BytesIO(make_drawn_pdf(first)), incremental=True)
+        stream = DecodedStreamObject()
+        stream.set_data(then.encode("latin-1"))
+        writer.pages[0][NameObject("/Contents")] = writer._add_object(stream)
+        out = io.BytesIO()
+        writer.write(out)
+        self.assertGreater(out.getvalue().count(b"%%EOF"), 1, "fixture must really be an incremental update")
+        return check(out.getvalue())
+
+    def test_the_same_words_in_a_different_order_were_not_removed(self):
+        """Seen in scanned documents whose text layer a later save rewrote:
+        the pieces come out interleaved differently, so "alphabeta" is
+        nowhere in the new text even as part of a longer word. But the page
+        has exactly the letters it had."""
+        before = "BT /F1 12 Tf 1 0 0 1 40 200 Tm (alphabeta) Tj 1 0 0 1 200 200 Tm (gamma) Tj ET"
+        after = ("BT /F1 12 Tf 1 0 0 1 40 200 Tm (alp) Tj 1 0 0 1 100 200 Tm (gamma) Tj "
+                 "1 0 0 1 200 200 Tm (habeta) Tj ET")
+        self.assert_clean(self.earlier_version(before, after))
+
+    def test_removed_words_are_reported_without_the_ones_that_were_only_split(self):
+        """The second save removes one phrase. The first save also happens to
+        have "Statement" in two pieces, which must not be reported as two
+        removed words."""
+        before = ("BT /F1 12 Tf 1 0 0 1 40 200 Tm (Stat) Tj 1 0 0 1 240 200 Tm (ement of the claim) Tj "
+                  "1 0 0 1 40 150 Tm (Witness: Okonkwo) Tj ET")
+        after = "BT /F1 12 Tf 1 0 0 1 40 200 Tm (Statement of the claim) Tj ET"
+        r = self.earlier_version(before, after)
+        found = [f for f in r["findings"] if f["kind"] == "earlier_revision"]
+        self.assertEqual(len(found), 1, r["findings"])
+        self.assertEqual(found[0]["text"].split(), ["Okonkwo", "Witness:"])
+
+    # ---- text that can't be read ----
+
+    def test_undecodable_text_is_skipped(self):
+        """A font with no usable character map comes out as glyph names, at
+        positions that mean nothing."""
+        from core import pdf_engine as e
+        points = [(100 + 3 * i, 200) for i in range(15)]
+        texts = [(1, "/i0/i0/i0/i0/i0", points, (0.0, 0.0, 0.0), False, 12.0)]
+        cover = (2, (90, 190, 250, 215), "shape", (0.0, 0.0, 0.0), True, ())
+        self.assertEqual(e._text_findings(texts, [cover], 1)[0], [])
+        readable = [(1, "fifteen letters", points, (0.0, 0.0, 0.0), False, 12.0)]
+        self.assertEqual(len(e._text_findings(readable, [cover], 1)[0]), 1)

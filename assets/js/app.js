@@ -1458,6 +1458,7 @@
     function renderRedactionReport(report) {
         const KIND = {
             covered_text:        'Hidden under a box',
+            same_colour_text:    'Same colour as the box behind it',
             unapplied_redaction: 'Redaction not applied',
             earlier_revision:    'In an earlier saved version',
         };
@@ -1479,8 +1480,8 @@
             </div>
             ${rows ? `<div class="inspect-section-title">What's still in the file</div>${rows}` : ''}
             ${meta ? `<div class="inspect-section-title">Document properties (also visible to anyone)</div>${meta}` : ''}
-            ${(report.invisible_text_pages || []).length ? `<div class="inspect-section-title">Invisible text layer</div>
-                <div class="inspect-row"><span class="inspect-val">Pages ${escHtml(report.invisible_text_pages.join(', '))} carry an invisible text layer, typical of scanned documents with OCR. If something was blacked out in the scan itself, the matching words may still be in this layer.</span></div>` : ''}
+            ${(report.invisible_text_pages || []).length ? `<div class="inspect-section-title">Text layer that can't be seen</div>
+                <div class="inspect-row"><span class="inspect-val">Pages ${escHtml(report.invisible_text_pages.join(', '))} carry text that can't be seen: an invisible layer, or text behind a picture, typical of scanned documents with OCR. If something was blacked out in the scan itself, the matching words may still be in this layer.</span></div>` : ''}
             <p class="redaction-limits">${(report.limitations || []).map(escHtml).join(' ')}</p>`;
         updateStatus('checkredact-status', found ? 'Done: hidden text found.' : 'Done: no hidden text found.', found ? 'text-red' : 'text-green');
     }
