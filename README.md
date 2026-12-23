@@ -95,7 +95,7 @@ report, so a narrowed check never looks like a full one.
 | `changed-only` | `false` | Check only the PDFs that changed in the pull request or push. |
 | `password` | | Password for encrypted PDFs. Pass it from a secret. |
 | `fail-on-hidden-text` | `true` | `false` reports findings as warnings and passes. |
-| `fail-on-error` | `true` | Fail when a file can't be checked (unreadable, not a PDF, wrong password) or the paths contain no PDFs. |
+| `fail-on-error` | `true` | Fail when a file can't be checked (unreadable, not a PDF, wrong password, or a page in it can't be read) or the paths contain no PDFs. |
 | `show-text` | `false` | Include the hidden text in the log, annotations and summary. |
 
 | Output | |
@@ -108,9 +108,9 @@ report, so a narrowed check never looks like a full one.
 
 `@v0` always points at the newest 0.x release, so fixes, including security
 updates to the PDF library, reach you without editing your workflow. To choose
-when you update instead, pin a release (`kdigitalsystems/nilpdf@v0.4.0`) or,
+when you update instead, pin a release (`kdigitalsystems/nilpdf@v0.4.1`) or,
 for the strongest supply-chain guarantee, a commit
-(`kdigitalsystems/nilpdf@<commit-sha> # v0.4.0`), and let Dependabot propose
+(`kdigitalsystems/nilpdf@<commit-sha> # v0.4.1`), and let Dependabot propose
 the bumps.
 
 The action needs Python 3.10 or newer on the runner. GitHub-hosted runners
@@ -133,7 +133,7 @@ The same check as a command, for scripts, pre-commit and other CI systems. It
 runs locally and makes no network requests:
 
 ```bash
-pip install git+https://github.com/kdigitalsystems/nilpdf@v0.4.0
+pip install git+https://github.com/kdigitalsystems/nilpdf@v0.4.1
 nilpdf check-redaction filing.pdf      # exit 0 clean, 1 hidden text, 2 couldn't check
 nilpdf check-redaction published/      # every PDF under a directory
 ```
@@ -141,8 +141,8 @@ nilpdf check-redaction published/      # every PDF under a directory
 Or run it once without installing anything, with [uv](https://docs.astral.sh/uv/) or pipx:
 
 ```bash
-uvx --from git+https://github.com/kdigitalsystems/nilpdf@v0.4.0 nilpdf check-redaction filing.pdf
-pipx run --spec git+https://github.com/kdigitalsystems/nilpdf@v0.4.0 nilpdf check-redaction filing.pdf
+uvx --from git+https://github.com/kdigitalsystems/nilpdf@v0.4.1 nilpdf check-redaction filing.pdf
+pipx run --spec git+https://github.com/kdigitalsystems/nilpdf@v0.4.1 nilpdf check-redaction filing.pdf
 ```
 
 It's also a pre-commit hook (`id: check-redaction`) and a Python API
@@ -317,8 +317,9 @@ pytest tests/ --ignore=tests/e2e
 Browser tests run the stamped site in Chromium against the real Pyodide runtime:
 every worker action, the package cache on a second visit, the engine's whole
 unit suite inside Pyodide, and the UI (redaction checker, feedback, offline
-mode, the analytics payload). They need Playwright and network access to the
-CDNs. The simplest way to match CI exactly is its container:
+mode, the analytics payload, and the form, signing, rotate, merge and inspect
+tools driven the way a visitor drives them). They need Playwright and network
+access to the CDNs. The simplest way to match CI exactly is its container:
 
 ```bash
 docker run --rm --network host -v "$PWD":/repo:ro -w /repo -e PIP_BREAK_SYSTEM_PACKAGES=1 -e NILPDF_E2E=1 \
@@ -400,7 +401,7 @@ installs the package from that same tag. Pushing a version tag runs
    examples in `README.md` and `python/README.md` (tests check they match),
    and merge to `main`.
 2. Tag the merge commit and push the tag:
-   `git tag -a v0.4.0 -m "nilpdf 0.4.0" && git push origin v0.4.0`
+   `git tag -a v0.4.1 -m "nilpdf 0.4.1" && git push origin v0.4.1`
 
 The workflow refuses to release unless the tag matches `__version__` and is on
 `main`. It runs the unit tests at that commit, builds the sdist and wheel,
