@@ -11,6 +11,8 @@ that kind reached production or nearly did:
 - the engine's whole unit suite running inside Pyodide itself
 - the feedback form, the redaction checker, offline mode, and the analytics
   payload, through the actual UI
+- the redaction checker on PDFs made by a real program: pages printed by
+  this same Chromium, which is how a large share of real PDFs are made
 
 Run with: pip install -r requirements-e2e.txt && python -m pytest tests/e2e
 """
@@ -429,6 +431,96 @@ def test_analytics_receives_only_the_tool_name(page, site_url):
     events = [e for e in pushed if isinstance(e, list) and e and e[0] == "event"]
     assert events == [["event", "tool_complete", {"tool": "merge"}]], pushed
     assert "acme" not in json.dumps(pushed), "a file name reached analytics"
+
+
+# ── The checker on PDFs made by a real program ─────────────────────────────
+
+NAME = "Margaret Okonkwo-Reyes"
+
+
+def sentence(name=NAME):
+    return "<p>The settlement was signed on behalf of the claimant by " + name + " at the regional office.</p>"
+
+
+def box_over(colour):
+    cover = "<span style='position:absolute;left:-2px;top:-2px;right:-2px;bottom:-2px;background:" + colour + "'></span>"
+    return sentence("<span style='position:relative'>" + NAME + cover + "</span>")
+
+
+TABLE = "<table style='border-collapse:collapse'>" + "".join(
+    "<tr style='background:" + ("#ddd" if i % 2 else "#fff") + "'><td style='border:1px solid #333;padding:6px'>Exhibit "
+    + str(i) + "</td><td style='border:1px solid #333;padding:6px'>" + NAME + ", statement " + str(i) + "</td></tr>"
+    for i in range(1, 7)) + "</table>"
+BAR = "<div style='position:fixed;{}:0;left:0;right:0;background:#eee;padding:4px'>Case 4:19-cv-00412</div>"
+
+# Pages where the name can't be seen but is still in the file: (HTML, kind of finding).
+HIDDEN_PAGES = {
+    "highlighted in black": (sentence("<span style='background:#000;color:#000'>" + NAME + "</span>"), "same_colour_text"),
+    "white text on a white panel": ("<div style='background:#fff;padding:4px'>"
+                                    + sentence("<span style='color:#fff'>" + NAME + "</span>") + "</div>", "same_colour_text"),
+    "a black box placed over it": (box_over("#000"), "covered_text"),
+    "a white box placed over it": (box_over("#fff"), "covered_text"),
+}
+# Ordinary pages. Each is a layout an earlier version of the checker flagged,
+# or one built the same way as one it flagged.
+ORDINARY_PAGES = {
+    "plain text": sentence() + sentence("her solicitor"),
+    "a yellow highlight": sentence("<mark>" + NAME + "</mark>"),
+    "white text on a black banner": "<div style='background:#000;color:#fff;padding:12px'><h2>" + NAME + "</h2></div>" + sentence(),
+    "a table with shaded rows": TABLE,
+    "a gradient panel with rounded corners": "<div style='background:linear-gradient(90deg,#036,#69c);color:#fff;"
+                                             "border-radius:12px;padding:14px'>" + sentence() + "</div>",
+    "a text shadow and a translucent block": "<h1 style='text-shadow:2px 2px 0 #999'>" + NAME + "</h1><div style='opacity:.6'>"
+                                             + sentence() + "</div>",
+    "a card that clips its overflow": "<div style='width:260px;height:60px;overflow:hidden;border:1px solid #000;background:#fafafa'>"
+                                      + sentence() + "</div><p>After the card.</p>",
+    # Several printed pages: each has the page's own white background, clipped
+    # to the printable area, painted around the text.
+    "sixty paragraphs over several pages": "<div style='background:#fff'>" + "".join(sentence() for _ in range(60)) + "</div>",
+}
+
+
+def print_to_pdf(browser, body):
+    page = browser.new_page()
+    try:
+        page.set_content('<html><body style="font:16px Arial,sans-serif;margin:40px;line-height:1.7">' + body + "</body></html>")
+        return page.pdf(format="Letter", print_background=True)
+    finally:
+        page.close()
+
+
+def check_redaction(data):
+    from core.pdf_engine import process_check_redaction
+    return json.loads(process_check_redaction(data))
+
+
+@pytest.mark.parametrize("case", sorted(HIDDEN_PAGES))
+def test_checker_finds_text_hidden_in_a_page_chromium_printed(browser, case):
+    body, kind = HIDDEN_PAGES[case]
+    report = check_redaction(print_to_pdf(browser, body))
+    found = [f for f in report["findings"] if f["kind"] == kind]
+    assert found, report["findings"]
+    # The report names what is hidden and nothing next to it.
+    assert [f["text"] for f in found] == [NAME], found
+
+
+@pytest.mark.parametrize("case", sorted(ORDINARY_PAGES))
+def test_checker_leaves_ordinary_pages_chromium_printed_alone(browser, case):
+    pdf = print_to_pdf(browser, ORDINARY_PAGES[case])
+    report = check_redaction(pdf)
+    assert not report["hidden_text_found"], report["findings"]
+    # Clean because nothing is hidden, not because the text isn't there.
+    assert "Margaret" in PdfReader(io.BytesIO(pdf)).pages[0].extract_text()
+
+
+def test_checker_reports_text_a_fixed_header_really_covers(browser):
+    """A bar fixed to the top of every printed page, with the text flowing
+    underneath it: the lines under the bar can't be seen, and say so."""
+    body = BAR.format("top") + "".join(sentence() for _ in range(60))
+    report = check_redaction(print_to_pdf(browser, body))
+    assert report["pages"] > 1
+    assert {f["kind"] for f in report["findings"]} == {"covered_text"}, report["findings"]
+    assert all(f["page"] > 1 for f in report["findings"]), "page 1 starts below the bar"
 
 
 if __name__ == "__main__":

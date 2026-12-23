@@ -14,6 +14,12 @@ updates:
       # moves — see the comments in requirements.txt.
       - dependency-name: "cryptography"
       - dependency-name: "Pillow"
+      # reportlab 5.1.1 and later need Pillow 13, and the browser can only have
+      # the Pillow in Pyodide's lockfile (12.2.0). Installing a newer reportlab
+      # there would fail for every visitor on their first visit. Remove this
+      # when PYODIDE_VERSION moves to a release that ships Pillow 13.
+      - dependency-name: "reportlab"
+        versions: [">5.1.0"]
       # pypdf and reportlab bumps ARE wanted, but must be mirrored into the
       # PACKAGES pins in assets/js/pdf_worker.js. CI enforces that:
       # tests/test_site_consistency.py fails while the two disagree, so such a PR

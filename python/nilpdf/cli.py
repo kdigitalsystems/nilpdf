@@ -26,6 +26,7 @@ EXIT_ERROR = 2
 
 KIND_LABELS = {
     "covered_text": "hidden under a box",
+    "same_colour_text": "same colour as the box behind it",
     "unapplied_redaction": "redaction not applied",
     "earlier_revision": "in an earlier saved version",
 }
@@ -34,8 +35,10 @@ CHECK_DESCRIPTION = """\
 Report text that is still in a PDF but hidden from view. A black box drawn
 over text only covers it: the text stays in the file, where copy, search and
 extraction can still find it. This checks every page for text under opaque
-shapes or images, redaction marks that were never applied, and text kept in
-earlier saved versions of the file. It needs only the redacted file.
+boxes, thick lines and image patches, text written in the colour of the box
+behind it (what highlighting in black produces), redaction marks that were
+never applied, and text kept in earlier saved versions of the file. It needs
+only the redacted file.
 
 Everything runs locally. No file is uploaded and no network request is made."""
 
@@ -47,9 +50,10 @@ exit codes:
 
 limitations:
   Text that was never in the file as text, such as a scanned page with a
-  black bar burned into the image, can't be checked this way. Positions are
-  estimated from average character widths, so a reported phrase can include a
-  neighbouring word or miss one at the edge of a box.
+  black bar burned into the image, can't be checked this way. Text behind a
+  picture is noted, not reported. Positions are worked out from each font's
+  character widths, so a reported phrase can include a neighbouring word or
+  miss one at the edge of a box.
 
 examples:
   nilpdf check-redaction filing.pdf
@@ -138,8 +142,8 @@ def _print_result(result, verbose):
     invisible = result.get("invisible_text_pages") or []
     if invisible:
         pages = ", ".join(str(p) for p in invisible)
-        print(f"  note: page(s) {pages} carry an invisible text layer, typical of scanned documents with OCR. "
-              "Words blacked out in the scan itself may still be in it.")
+        print(f"  note: page(s) {pages} carry text that can't be seen: an invisible layer, or text behind a "
+              "picture, typical of scans with OCR. Words blacked out in the scan itself may still be in it.")
     if verbose:
         for key, value in (result.get("metadata") or {}).items():
             print(f"  property {key}: {_safe(value)}")

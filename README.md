@@ -108,9 +108,9 @@ report, so a narrowed check never looks like a full one.
 
 `@v0` always points at the newest 0.x release, so fixes, including security
 updates to the PDF library, reach you without editing your workflow. To choose
-when you update instead, pin a release (`kdigitalsystems/nilpdf@v0.3.0`) or,
+when you update instead, pin a release (`kdigitalsystems/nilpdf@v0.4.0`) or,
 for the strongest supply-chain guarantee, a commit
-(`kdigitalsystems/nilpdf@<commit-sha> # v0.3.0`), and let Dependabot propose
+(`kdigitalsystems/nilpdf@<commit-sha> # v0.4.0`), and let Dependabot propose
 the bumps.
 
 The action needs Python 3.10 or newer on the runner. GitHub-hosted runners
@@ -133,7 +133,7 @@ The same check as a command, for scripts, pre-commit and other CI systems. It
 runs locally and makes no network requests:
 
 ```bash
-pip install git+https://github.com/kdigitalsystems/nilpdf@v0.3.0
+pip install git+https://github.com/kdigitalsystems/nilpdf@v0.4.0
 nilpdf check-redaction filing.pdf      # exit 0 clean, 1 hidden text, 2 couldn't check
 nilpdf check-redaction published/      # every PDF under a directory
 ```
@@ -141,8 +141,8 @@ nilpdf check-redaction published/      # every PDF under a directory
 Or run it once without installing anything, with [uv](https://docs.astral.sh/uv/) or pipx:
 
 ```bash
-uvx --from git+https://github.com/kdigitalsystems/nilpdf@v0.3.0 nilpdf check-redaction filing.pdf
-pipx run --spec git+https://github.com/kdigitalsystems/nilpdf@v0.3.0 nilpdf check-redaction filing.pdf
+uvx --from git+https://github.com/kdigitalsystems/nilpdf@v0.4.0 nilpdf check-redaction filing.pdf
+pipx run --spec git+https://github.com/kdigitalsystems/nilpdf@v0.4.0 nilpdf check-redaction filing.pdf
 ```
 
 It's also a pre-commit hook (`id: check-redaction`) and a Python API
@@ -150,6 +150,29 @@ It's also a pre-commit hook (`id: check-redaction`) and a Python API
 The package ships `core/pdf_engine.py` itself as `nilpdf.engine`, so the browser
 and the CLI always run the same engine; `tests/test_package.py` builds the
 wheel and checks they're byte-identical.
+
+---
+
+## How well the checker works
+
+A check that misses real redactions is useless, and one that flags ordinary
+documents gets switched off. Both are measured on documents nobody here made,
+by [`scripts/evaluate_checker.py`](scripts/evaluate_checker.py):
+
+| Documents | Result |
+|---|---|
+| The test files of Free Law Project's [x-ray](https://github.com/freelawproject/x-ray): court filings with known answers | Finds all 3 with bad redactions, including one x-ray lists as a known miss. Flags none of the 23 that are built to look like bad redactions and aren't. CI fails if either number changes. |
+| 200 PDFs from [GovDocs1](https://digitalcorpora.org/corpora/file-corpora/files/), a public corpus of US government documents | Flags 6. In each, text really can't be seen: chart labels under a white box, a caption under a table row. None is a redaction. |
+| Pages printed to PDF by Chromium, in the browser tests | Finds text highlighted in black, white on white, and under black or white boxes, and reports exactly the hidden words. Leaves highlights, banners, shaded tables and gradients alone. |
+
+So a finding means there is text in the file that a reader can't see. It
+doesn't mean someone tried to redact it: a chart that hides its own labels is
+flagged too, and `exclude` is there for files you have looked at.
+
+**What it can't do.** It reads text, not pictures: a scan with a black bar
+burned into the image has nothing to find, and text behind a picture is noted,
+not reported. Boxes drawn as curves or freehand ink aren't recognised. It can't
+tell what was meant to be hidden, only what is.
 
 ---
 
@@ -183,7 +206,7 @@ runtime is cached the tools do not touch the network at all.
 | **Repair** | Recover pages from corrupted or truncated PDFs |
 | **Inspect** | View metadata and page information |
 | **Redact** | Black out sensitive areas and add text notes to a PDF |
-| **Check Redaction** | Find text still hiding under black boxes, unapplied redactions, or earlier saved versions of a "redacted" PDF |
+| **Check Redaction** | Find text still hiding in a "redacted" PDF: under black boxes and white-out, highlighted in black, in unapplied redactions, or in earlier saved versions |
 
 All tools support password-protected PDFs.
 
@@ -299,7 +322,7 @@ CDNs. The simplest way to match CI exactly is its container:
 
 ```bash
 docker run --rm --network host -v "$PWD":/repo:ro -w /repo -e PIP_BREAK_SYSTEM_PACKAGES=1 -e NILPDF_E2E=1 \
-  mcr.microsoft.com/playwright/python:v1.64.1-noble \
+  mcr.microsoft.com/playwright/python:v1.65.2-noble \
   bash -c "pip install -q -r requirements-e2e.txt && python -m pytest -p no:cacheprovider tests/e2e -v"
 ```
 
@@ -336,6 +359,7 @@ enforces that, along with the other rules below.
 | **Lint** | `ruff` (undefined names, unused imports) and `actionlint` (workflow syntax), with actionlint's download checksum-verified |
 | **Tests (Python 3.14)** | The unit suite on the browser's Python, with a coverage floor on the engine (`fail_under` in `pyproject.toml`), plus the SEO pages being out of sync with `generate_pages.py` |
 | **Tests (Python 3.10, 3.12)** | The rest of the range the pip package supports |
+| **Checker accuracy** | Runs the redaction checker on real court filings with known answers (x-ray's test files, fetched at a pinned commit) and fails if a bad redaction is missed or a clean file is flagged |
 | **Browser tests** | What unit tests can't see: the worker failing to boot, a broken offline mode, UI state, the deploy stamping, and the engine on the real WebAssembly libraries |
 | **GitHub Action (Python 3.10, 3.14)** | Runs [`action.yml`](action.yml) itself in clean containers: installs from the checkout, passes a clean PDF, fails on hidden text, reports without failing when told to, and runs `exclude` and `changed-only` against the job's own checkout. [`tests/test_action.py`](tests/test_action.py) covers the details, including crafted file names and PDF text that try to inject workflow commands or HTML, and every case where `changed-only` must fall back to checking everything |
 | **Deploy** | `main` only, and only after **every** job above passes. Stamps the build with [`scripts/stamp_build.py`](scripts/stamp_build.py), then publishes to GitHub Pages |
