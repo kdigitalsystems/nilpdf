@@ -27,7 +27,7 @@ import zipfile
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from test_engine import box, make_encrypted_pdf, make_line_pdf  # noqa: E402
+from test_engine import box, make_encrypted_pdf, make_line_pdf, make_pdf_with_unreadable_page  # noqa: E402
 
 HAVE_BUILD_TOOLS = (importlib.util.find_spec("hatchling") is not None
                     and importlib.util.find_spec("pip") is not None)
@@ -210,6 +210,29 @@ class TestCheckRedactionCommand(PackageTestCase):
         self.assertIn("missing.pdf: cannot read file", out)
         self.assertNotIn("Traceback", out)
         self.assertNotIn("EOF marker", out, "pypdf's internal warnings must not leak into the report")
+
+    def test_a_file_with_a_page_that_could_not_be_read_is_not_called_clean(self):
+        """It used to print "OK ... no hidden text" for a file whose page it
+        had not been able to look at."""
+        self.write("unread.pdf", make_pdf_with_unreadable_page())
+        self.addCleanup(os.remove, os.path.join(self.fx, "unread.pdf"))   # other tests list this folder
+        r = self.nilpdf("check-redaction", "unread.pdf")
+        self.assertEqual(r.returncode, 2, self.out(r))
+        self.assertIn("unread.pdf: page 2 could not be read, so the file was not fully checked", self.out(r))
+        self.assertNotIn("OK ", self.out(r))
+        self.assertNotIn("Traceback", self.out(r))
+
+        [entry] = json.loads(self.nilpdf("check-redaction", "unread.pdf", "--json").stdout)["files"]
+        self.assertEqual(entry["unchecked_pages"], [2])
+        self.assertIn("could not be read", entry["error"])
+
+    def test_hidden_text_is_still_reported_when_another_page_could_not_be_read(self):
+        self.write("unread_hidden.pdf", make_pdf_with_unreadable_page(draw=box(0, 0, 0)))
+        self.addCleanup(os.remove, os.path.join(self.fx, "unread_hidden.pdf"))   # other tests list this folder
+        r = self.nilpdf("check-redaction", "unread_hidden.pdf")
+        self.assertEqual(r.returncode, 1, self.out(r))
+        self.assertIn("HIDDEN  unread_hidden.pdf", self.out(r))
+        self.assertIn("page(s) 2 could not be read and were not checked", self.out(r))
 
     def test_hidden_text_wins_over_errors_in_the_exit_code(self):
         self.assertEqual(self.nilpdf("check-redaction", "hidden.pdf", "notes.txt").returncode, 1)

@@ -119,6 +119,13 @@ def _check_one(path, password):
         report = check_redaction(data, password=password)
     except Exception as exc:  # malformed PDFs raise many unrelated exception types
         return {"path": label, "error": _describe_error(exc)}
+    unchecked = report.get("unchecked_pages") or []
+    if unchecked and not report.get("hidden_text_found"):
+        # A page that could not be read was not checked, so this file can't be
+        # called clean. Reporting it as an error makes a gate stop on it.
+        pages = ", ".join(str(p) for p in unchecked)
+        return {"path": label, **report,
+                "error": f"page{'' if len(unchecked) == 1 else 's'} {pages} could not be read, so the file was not fully checked"}
     return {"path": label, **report}
 
 
@@ -139,6 +146,9 @@ def _print_result(result, verbose):
     else:
         pages = result.get("pages")
         print(f"OK      {path}: no hidden text ({pages} page{'' if pages == 1 else 's'})")
+    unchecked = result.get("unchecked_pages") or []
+    if unchecked:
+        print(f"  note: page(s) {', '.join(str(p) for p in unchecked)} could not be read and were not checked.")
     invisible = result.get("invisible_text_pages") or []
     if invisible:
         pages = ", ".join(str(p) for p in invisible)

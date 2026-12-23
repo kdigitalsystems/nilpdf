@@ -10,7 +10,7 @@ were, on the machine running the code.
 import json as _json
 import os as _os
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 __all__ = ["check_redaction", "__version__"]
 
@@ -30,6 +30,9 @@ def check_redaction(source, password=""):
     - ``metadata``: document properties, which can also reveal information
     - ``invisible_text_pages``: pages with a text layer that can't be seen:
       invisible text, or text behind a picture (typically a scan with OCR)
+    - ``unchecked_pages``: pages that could not be read, and so were not
+      checked. A file with any is not known to be clean, whatever
+      ``hidden_text_found`` says
     - ``pages`` and ``limitations``
 
     Raises ``ValueError`` for a wrong or missing password, and pypdf's errors
