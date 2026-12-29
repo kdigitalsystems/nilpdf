@@ -467,6 +467,8 @@ button {
     cursor: crosshair;
     touch-action: none;
 }
+/* A page is being drawn: nothing may be placed on it until the right one shows. */
+.redact-overlay.is-rendering { pointer-events: none; }
 
 .redact-box {
     position: absolute;
@@ -957,6 +959,7 @@ select.text-input {
 }
 .redaction-verdict.is-leak  { border-color: #dc2626; background: rgba(220, 38, 38, 0.08); }
 .redaction-verdict.is-clean { border-color: #059669; background: rgba(5, 150, 105, 0.08); }
+.redaction-verdict.is-incomplete { border-color: #d97706; background: rgba(217, 119, 6, 0.08); }
 .redaction-hit { font-family: 'IBM Plex Mono', ui-monospace, monospace; word-break: break-word; }
 .redaction-limits { font-size: 0.8125rem; color: var(--text-muted); margin: 0; padding: 0.75rem 0.75rem 0.875rem; }
 .inspect-val.highlight { color: var(--accent); font-weight: 700; }

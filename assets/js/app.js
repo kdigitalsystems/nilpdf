@@ -131,7 +131,7 @@
                 return;
             }
             updateStatus(e.data.id, e.data.msg, "");
-            const progBar = document.getElementById(e.data.id.replace('-status', '-progress'));
+            const progBar = progressBarFor(e.data.id);
             if (progBar) {
                 progBar.style.display = 'block';
                 if (e.data.pct >= 95) {
@@ -223,7 +223,7 @@
             }
             delete pendingStats[id];
             pendingCompressInfo = null;
-            const doneBar = document.getElementById(id.replace('-status', '-progress'));
+            const doneBar = progressBarFor(id);
             if (doneBar) { doneBar.style.display = 'none'; doneBar.value = 0; }
 
         } else if (type === 'ERROR') {
@@ -231,7 +231,7 @@
             pendingFooters[id] = false;
             delete pendingDownloads[id];
             pendingCompressInfo = null;
-            const errBar = document.getElementById(id.replace('-status', '-progress'));
+            const errBar = progressBarFor(id);
             if (errBar) { errBar.style.display = 'none'; errBar.value = 0; }
         }
     };
@@ -272,6 +272,13 @@
         el.textContent = msg;
         el.className = `status-message ${cls}`;
         el.classList.toggle('is-loading', !cls && (msg.endsWith('...') || msg.endsWith('…')));
+    }
+
+    // A tool's progress bar, if it has one. Merge's status line is plain
+    // 'status', which the old lookup turned into the status line itself, and
+    // then hid: a failed merge showed no message at all.
+    function progressBarFor(id) {
+        return id.endsWith('-status') ? document.getElementById(id.slice(0, -'-status'.length) + '-progress') : null;
     }
 
     /** 3. NAVIGATION **/
@@ -482,7 +489,9 @@
         part = part.trim();
         if (part.includes('-')) {
             let [s, e] = part.split('-').map(n => parseInt(n.trim()));
-            if (!isNaN(s) && !isNaN(e)) {
+            // No PDF this page can open has a million pages; a typo like
+            // 1-10000000 used to build the whole list and crash the click.
+            if (!isNaN(s) && !isNaN(e) && Math.abs(e - s) <= 1000000) {
                 if (s > e) [s, e] = [e, s];
                 for (let i = s; i <= e; i++) indices.push(i - 1);
             }
@@ -560,10 +569,106 @@
     }
 
     function parsePageRange(rangeStr) {
-        const indices = [];
-        rangeStr.replace(/\s/g, '').split(',').forEach(p => indices.push(...parseRangePart(p)));
-        return [...new Set(indices)].sort((a, b) => a - b);
+        const indices = new Set();
+        // Phones and word processors turn "2-4" into "2–4"; read every kind of dash as a hyphen.
+        rangeStr.replace(/[\u2010-\u2015\u2212]/g, '-').replace(/\s/g, '').split(',')
+            .forEach(p => parseRangePart(p).forEach(i => indices.add(i)));
+        return [...indices].sort((a, b) => a - b);
     }
+
+    /** Turn an uploaded image into a PNG, drawn the way the browser shows it.
+     *
+     *  The engine reads PNG, JPEG and a few others. An SVG, an AVIF, or any
+     *  other format the browser can preview used to be sent as it was: the
+     *  preview looked right, "Done!" appeared, and the signature was simply
+     *  not in the PDF. A phone photo's rotation tag is applied here too, since
+     *  the engine ignores it. */
+    function imageFileToPng(file, maxSide = 1600) {
+        return new Promise((resolve, reject) => {
+            const url = URL.createObjectURL(file);
+            const img = new Image();
+            img.onload = () => {
+                try {
+                    // An SVG with no size of its own reports 0 x 0.
+                    const w0 = img.naturalWidth || 400, h0 = img.naturalHeight || 140;
+                    const k = Math.min(1, maxSide / Math.max(w0, h0));
+                    const canvas = document.createElement('canvas');
+                    canvas.width  = Math.max(1, Math.round(w0 * k));
+                    canvas.height = Math.max(1, Math.round(h0 * k));
+                    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+                    resolve({ dataUrl: canvas.toDataURL('image/png'), aspect: canvas.width / canvas.height });
+                } catch (err) {
+                    reject(err);
+                } finally {
+                    URL.revokeObjectURL(url);
+                }
+            };
+            img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('unreadable image')); };
+            img.src = url;
+        });
+    }
+
+    /** The shape of a signature saved earlier, measured from the image itself. */
+    function imageAspect(dataUrl, fallback) {
+        return new Promise(resolve => {
+            const img = new Image();
+            img.onload  = () => resolve((img.naturalWidth && img.naturalHeight) ? img.naturalWidth / img.naturalHeight : fallback);
+            img.onerror = () => resolve(fallback);
+            img.src = dataUrl;
+        });
+    }
+
+    /** Wrap a page-drawing function so only one drawing runs at a time, and a
+     *  request made meanwhile is drawn straight after it.
+     *
+     *  Two quick clicks on "Next" used to start two drawings on one canvas.
+     *  pdf.js refuses the second, so the screen kept page 2 while the label,
+     *  and everything stored for "the current page", said page 3: in Redact
+     *  the boxes went onto a page the visitor was not looking at.
+     *
+     *  While a drawing is in flight the overlay ignores the pointer, so
+     *  nothing can be placed on a page that is about to change. */
+    function latestOnly(draw, overlayOf) {
+        let current = null, again = false;
+        return function request() {
+            if (current) { again = true; return current; }
+            current = (async () => {
+                const overlay = overlayOf && overlayOf();
+                if (overlay) overlay.classList.add('is-rendering');
+                try {
+                    do { again = false; await draw(); } while (again);
+                } finally {
+                    current = null;
+                    if (overlay) overlay.classList.remove('is-rendering');
+                }
+            })();
+            return current;
+        };
+    }
+
+    /** A password typed after the file was chosen: open the file again with it.
+     *
+     *  The preview tools open a file when it is chosen. If that failed for
+     *  want of a password, the message said to enter it "and try again", and
+     *  there was nothing to try: choosing the same file a second time does not
+     *  count as a change. Only a failed load is retried, so retyping a
+     *  password never discards work on a file that is already open. */
+    function bindPasswordRetries() {
+        document.querySelectorAll('input.password-input').forEach(pw => {
+            if (!pw.id.endsWith('-password')) return;
+            const tool   = pw.id.slice(0, -'-password'.length);
+            const upload = document.getElementById(`${tool}-upload`);
+            const status = document.getElementById(`${tool}-status`);
+            if (!upload || !status || upload.multiple) return;
+            const retry = () => {
+                const failed = status.classList.contains('text-red') && /password/i.test(status.textContent);
+                if (failed && pw.value && upload.files && upload.files[0]) upload.dispatchEvent(new Event('change'));
+            };
+            pw.addEventListener('change', retry);
+            pw.addEventListener('keydown', e => { if (e.key === 'Enter') retry(); });
+        });
+    }
+    bindPasswordRetries();
 
     /** 6. DRAG & DROP **/
     function bindDrop(zoneId, onDrop) {
@@ -926,7 +1031,10 @@
         const indices = parsePageRange(range);
         const invalid = indices.filter(i => i < 0 || i >= rotateTotalPages);
         const valid   = indices.filter(i => i >= 0 && i < rotateTotalPages);
-        if (invalid.length) {
+        if (indices.length === 0) {
+            preview.textContent = '⚠ Enter page numbers like 1, 3-5, or leave the box empty to rotate every page';
+            preview.className   = 'range-preview text-red';
+        } else if (invalid.length) {
             preview.textContent = `⚠ Page(s) ${invalid.map(i => i + 1).join(', ')} out of range (1-${rotateTotalPages})`;
             preview.className   = 'range-preview text-red';
         } else {
@@ -955,6 +1063,12 @@
         const degrees  = parseInt(document.getElementById('rotate-degrees').value);
         const pagesStr = document.getElementById('rotate-pages').value.trim();
         const indices  = pagesStr ? parsePageRange(pagesStr) : [];
+        // An empty box means every page. Text that names no page ("odd", "3-")
+        // used to mean the same, while the preview said "Rotating 0 page(s)".
+        if (pagesStr && indices.length === 0) {
+            updateStatus('rotate-status', 'Enter page numbers like 1, 3-5, or leave the box empty to rotate every page.', 'text-red');
+            return;
+        }
         const password = document.getElementById('rotate-password').value;
         const buffer   = await toUint8(rotateInput.files[0]);
         pendingDownloads['rotate-status'] = stem(rotateInput.files[0].name) + '_rotated.pdf';
@@ -1372,7 +1486,7 @@
             ['Created',  val(parsePdfDate(info.CreationDate))],
             ['Modified', val(parsePdfDate(info.ModDate))],
         ]);
-        const encrypted = !!info.IsEncrypted;
+        const encrypted = !!info.EncryptFilterName;
         const hasForms  = info.IsAcroFormPresent ? 'Yes (AcroForm)'
                         : info.IsXFAPresent      ? 'Yes (XFA)'
                         : 'No';
@@ -1471,11 +1585,20 @@
             <div class="inspect-row"><span class="inspect-key">${escHtml(k)}</span><span class="inspect-val">${escHtml(v)}</span></div>`).join('');
         const found = report.hidden_text_found;
         const n = (report.findings || []).length;
+        // A page the checker could not read has not been checked. Never show
+        // "No hidden text found" over a file with one.
+        const unchecked = report.unchecked_pages || [];
+        const incomplete = !found && unchecked.length > 0;
+        const uncheckedNote = unchecked.length
+            ? `Page${unchecked.length === 1 ? '' : 's'} ${escHtml(unchecked.join(', '))} could not be read, so ${unchecked.length === 1 ? 'it was' : 'they were'} not checked.`
+            : '';
         document.getElementById('checkredact-results').innerHTML = `
-            <div class="redaction-verdict ${found ? 'is-leak' : 'is-clean'}" role="status">
-                <strong>${found ? `Hidden text found: ${n} place${n === 1 ? '' : 's'}` : 'No hidden text found'}</strong>
+            <div class="redaction-verdict ${found ? 'is-leak' : incomplete ? 'is-incomplete' : 'is-clean'}" role="status">
+                <strong>${found ? `Hidden text found: ${n} place${n === 1 ? '' : 's'}` : incomplete ? 'Could not check every page' : 'No hidden text found'}</strong>
                 <span>${found
-                    ? 'This text is invisible on the page but still in the file. Anyone can copy, search or extract it.'
+                    ? `This text is invisible on the page but still in the file. Anyone can copy, search or extract it.${uncheckedNote ? ' ' + uncheckedNote : ''}`
+                    : incomplete
+                    ? `${uncheckedNote} Nothing was found on the other pages, but this file can't be called clean.`
                     : `Checked ${escHtml(report.pages)} page${report.pages === 1 ? '' : 's'}: nothing is hiding under boxes, unapplied redactions or earlier saved versions.`}</span>
             </div>
             ${rows ? `<div class="inspect-section-title">What's still in the file</div>${rows}` : ''}
@@ -1483,7 +1606,9 @@
             ${(report.invisible_text_pages || []).length ? `<div class="inspect-section-title">Text layer that can't be seen</div>
                 <div class="inspect-row"><span class="inspect-val">Pages ${escHtml(report.invisible_text_pages.join(', '))} carry text that can't be seen: an invisible layer, or text behind a picture, typical of scanned documents with OCR. If something was blacked out in the scan itself, the matching words may still be in this layer.</span></div>` : ''}
             <p class="redaction-limits">${(report.limitations || []).map(escHtml).join(' ')}</p>`;
-        updateStatus('checkredact-status', found ? 'Done: hidden text found.' : 'Done: no hidden text found.', found ? 'text-red' : 'text-green');
+        updateStatus('checkredact-status',
+            found ? 'Done: hidden text found.' : incomplete ? 'Done: some pages could not be checked.' : 'Done: no hidden text found.',
+            found || incomplete ? 'text-red' : 'text-green');
     }
 
     /** ════ REDACT / EDIT (shared page-editor: click to add text, optionally draw redaction boxes) ════ */
@@ -1528,7 +1653,10 @@
         };
         bindSimpleDrop(`drop-zone-${prefix}`, input);
 
-        async function renderPage() {
+        function renderPage() {
+            return (renderPage.latest ||= latestOnly(drawPage, () => el('overlay')))();
+        }
+        async function drawPage() {
             const page = await state.pdfDoc.getPage(state.currentPage + 1);
             const viewport = page.getViewport({ scale: SCALE });
             const canvas = el('canvas');
@@ -1815,7 +1943,10 @@
         };
         bindSimpleDrop('drop-zone-sign', input);
 
-        async function renderSignPage() {
+        function renderSignPage() {
+            return (renderSignPage.latest ||= latestOnly(drawSignPage, () => el('overlay')))();
+        }
+        async function drawSignPage() {
             const page = await state.pdfDoc.getPage(state.currentPage + 1);
             const viewport = page.getViewport({ scale: SCALE });
             const canvas = el('canvas');
@@ -2061,14 +2192,17 @@
                 updateStatus('sign-status', 'Please choose an image file.', 'text-red');
                 return;
             }
-            const reader = new FileReader();
-            reader.onload = () => {
-                state.uploadedDataUrl = reader.result;
+            imageFileToPng(f).then(png => {
+                state.uploadedDataUrl = png.dataUrl;
+                state.uploadedAspect  = png.aspect;
                 const preview = el('upload-preview');
                 preview.src = state.uploadedDataUrl;
                 preview.hidden = false;
-            };
-            reader.readAsDataURL(f);
+            }).catch(() => {
+                state.uploadedDataUrl = null;
+                el('upload-preview').hidden = true;
+                updateStatus('sign-status', 'That image could not be read. Try a PNG or JPEG.', 'text-red');
+            });
         };
 
         function captureActiveSignature() {
@@ -2102,9 +2236,7 @@
             }
             if (state.padMode === 'upload') {
                 if (!state.uploadedDataUrl) return null;
-                const img = el('upload-preview');
-                const aspect = (img.naturalWidth && img.naturalHeight) ? img.naturalWidth / img.naturalHeight : 400 / 140;
-                return { dataUrl: state.uploadedDataUrl, aspect };
+                return { dataUrl: state.uploadedDataUrl, aspect: state.uploadedAspect || 400 / 140 };
             }
             return null;
         }
@@ -2136,7 +2268,7 @@
             let saved = null;
             try { saved = localStorage.getItem(SAVED_SIG_KEY); } catch (_) {}
             if (!saved) return;
-            addItemToCurrentPage(saved, 400 / 140);
+            imageAspect(saved, 400 / 140).then(aspect => addItemToCurrentPage(saved, aspect));
         };
         el('forget-saved').onclick = () => {
             try { localStorage.removeItem(SAVED_SIG_KEY); } catch (_) {}
@@ -2191,6 +2323,70 @@
         };
     })();
 
+    /** ════ FORM FIELDS (shared by Fill Forms and Fill & Sign) ═══════════════ */
+    // pdf.js reports a tick box's "on" state in exportValue and a radio
+    // button's in buttonValue, both without the slash the PDF itself uses (the
+    // engine adds it). This code used to read a radio's from exportValue, which
+    // a radio does not have: radios never showed as selected, and saving
+    // cleared them.
+    function formOnValue(field) {
+        const v = field.radioButton ? field.buttonValue : field.exportValue;
+        return v == null ? 'Yes' : String(v);
+    }
+    // A push button ("Print", "Submit") has nothing to fill in.
+    function isFormField(a) {
+        return a.subtype === 'Widget' && a.fieldName && a.fieldType && a.fieldType !== 'Sig' && !a.pushButton;
+    }
+    function formInitialValue(field) {
+        const v = field.fieldValue;
+        if (field.fieldType === 'Btn') return (v == null || v === '') ? 'Off' : String(v);
+        if (Array.isArray(v)) return field.multiSelect ? v.map(String) : (v.length ? String(v[0]) : '');
+        return v == null ? '' : String(v);
+    }
+    /** The control for one field. It reads and writes values[field.fieldName]. */
+    function buildFormControl(field, values) {
+        const name = field.fieldName;
+        let el;
+        if (field.fieldType === 'Btn' && field.radioButton) {
+            el = document.createElement('input');
+            el.type = 'radio';
+            el.name = name;
+            el.checked = values[name] === formOnValue(field);
+            el.onchange = () => { if (el.checked) values[name] = formOnValue(field); };
+        } else if (field.fieldType === 'Btn') {
+            el = document.createElement('input');
+            el.type = 'checkbox';
+            el.checked = values[name] === formOnValue(field);
+            el.onchange = () => { values[name] = el.checked ? formOnValue(field) : 'Off'; };
+        } else if (field.fieldType === 'Ch') {
+            el = document.createElement('select');
+            el.multiple = !!field.multiSelect;
+            (field.options || []).forEach(opt => {
+                const o = document.createElement('option');
+                o.value = opt.exportValue;
+                o.textContent = opt.displayValue;
+                el.appendChild(o);
+            });
+            const chosen = [].concat(values[name] ?? []).map(String);
+            if (el.multiple) Array.from(el.options).forEach(o => { o.selected = chosen.includes(o.value); });
+            else el.value = chosen[0] ?? '';
+            el.onchange = () => {
+                values[name] = el.multiple ? Array.from(el.selectedOptions).map(o => o.value) : el.value;
+            };
+        } else if (field.multiLine) {
+            el = document.createElement('textarea');
+            el.value = values[name] || '';
+            el.oninput = () => { values[name] = el.value; };
+        } else {
+            el = document.createElement('input');
+            el.type = 'text';
+            el.value = values[name] || '';
+            el.oninput = () => { values[name] = el.value; };
+        }
+        el.classList.add('fillform-field');
+        return el;
+    }
+
     /** ════ FILL FORM ═══════════════════════════════════════════════════════ */
     const fillformInput = document.getElementById('fillform-upload');
     let fillformPdfDoc = null, fillformCurrentPage = 0, fillformTotalPages = 0;
@@ -2198,6 +2394,7 @@
     let fillformValues = {};        // { fieldName: value }, persists across page navigation
     let fillformFile = null;
     let fillformScale = 1.5;
+    let fillformViewport = null;
 
     fillformInput.onchange = async () => {
         const f = fillformInput.files[0];
@@ -2222,7 +2419,7 @@
                 Array.from({ length: fillformTotalPages }, async (_, i) => {
                     const page = await fillformPdfDoc.getPage(i + 1);
                     const annots = await page.getAnnotations({ intent: 'display' });
-                    return annots.filter(a => a.subtype === 'Widget' && a.fieldName && a.fieldType && a.fieldType !== 'Sig');
+                    return annots.filter(isFormField);
                 })
             );
             let fieldCount = 0;
@@ -2231,7 +2428,7 @@
                 fields.forEach(field => {
                     fieldCount++;
                     if (!(field.fieldName in fillformValues)) {
-                        fillformValues[field.fieldName] = field.fieldValue || '';
+                        fillformValues[field.fieldName] = formInitialValue(field);
                     }
                 });
             });
@@ -2254,12 +2451,16 @@
     };
     bindSimpleDrop('drop-zone-fillform', fillformInput);
 
-    async function renderFillFormPage() {
+    function renderFillFormPage() {
+        return (renderFillFormPage.latest ||= latestOnly(drawFillFormPage, () => document.getElementById('fillform-overlay')))();
+    }
+    async function drawFillFormPage() {
         const page = await fillformPdfDoc.getPage(fillformCurrentPage + 1);
         const unscaled = page.getViewport({ scale: 1 });
         const availWidth = document.getElementById('fillform-canvas-wrap').parentElement.clientWidth;
         fillformScale = availWidth > 0 ? Math.min(availWidth / unscaled.width, 2.5) : 1.5;
         const viewport = page.getViewport({ scale: fillformScale });
+        fillformViewport = viewport;
         const canvas = document.getElementById('fillform-canvas');
         canvas.width = viewport.width;
         canvas.height = viewport.height;
@@ -2282,49 +2483,15 @@
 
         fields.forEach(field => {
             if (field.hidden) return;
-            const [x1, y1, x2, y2] = field.rect;
-            const left   = x1 * fillformScale;
-            const top    = canvas.height - y2 * fillformScale;
-            const width  = (x2 - x1) * fillformScale;
-            const height = (y2 - y1) * fillformScale;
-            let el;
-
-            if (field.fieldType === 'Btn' && field.radioButton) {
-                el = document.createElement('input');
-                el.type = 'radio';
-                el.name = field.fieldName;
-                el.className = 'fillform-field';
-                el.checked = fillformValues[field.fieldName] === field.exportValue;
-                el.onchange = () => { fillformValues[field.fieldName] = field.exportValue; };
-            } else if (field.fieldType === 'Btn') {
-                el = document.createElement('input');
-                el.type = 'checkbox';
-                el.className = 'fillform-field';
-                el.checked = fillformValues[field.fieldName] === field.exportValue;
-                el.onchange = () => { fillformValues[field.fieldName] = el.checked ? field.exportValue : '/Off'; };
-            } else if (field.fieldType === 'Ch') {
-                el = document.createElement('select');
-                el.className = 'fillform-field';
-                (field.options || []).forEach(opt => {
-                    const o = document.createElement('option');
-                    o.value = opt.exportValue;
-                    o.textContent = opt.displayValue;
-                    el.appendChild(o);
-                });
-                el.value = fillformValues[field.fieldName] || '';
-                el.onchange = () => { fillformValues[field.fieldName] = el.value; };
-            } else if (field.multiLine) {
-                el = document.createElement('textarea');
-                el.className = 'fillform-field';
-                el.value = fillformValues[field.fieldName] || '';
-                el.oninput = () => { fillformValues[field.fieldName] = el.value; };
-            } else {
-                el = document.createElement('input');
-                el.type = 'text';
-                el.className = 'fillform-field';
-                el.value = fillformValues[field.fieldName] || '';
-                el.oninput = () => { fillformValues[field.fieldName] = el.value; };
-            }
+            // The viewport knows the page's rotation and crop; the field's own
+            // rectangle does not, and put the boxes in the wrong place on
+            // rotated or cropped pages.
+            const [vx1, vy1, vx2, vy2] = fillformViewport.convertToViewportRectangle(field.rect);
+            const left   = Math.min(vx1, vx2);
+            const top    = Math.min(vy1, vy2);
+            const width  = Math.abs(vx2 - vx1);
+            const height = Math.abs(vy2 - vy1);
+            const el = buildFormControl(field, fillformValues);
 
             if (el.tagName !== 'INPUT' || (el.type !== 'checkbox' && el.type !== 'radio')) {
                 el.style.fontSize = Math.max(9, Math.min(height * 0.6, 11 * fillformScale)) + 'px';
@@ -2553,7 +2720,7 @@
                     Array.from({ length: state.totalPages }, async (_, i) => {
                         const page = await state.pdfDoc.getPage(i + 1);
                         const annots = await page.getAnnotations({ intent: 'display' });
-                        return annots.filter(a => a.subtype === 'Widget' && a.fieldName && a.fieldType && a.fieldType !== 'Sig');
+                        return annots.filter(isFormField);
                     })
                 );
                 let fieldCount = 0;
@@ -2562,7 +2729,7 @@
                     fields.forEach(field => {
                         fieldCount++;
                         if (!(field.fieldName in state.fieldValues)) {
-                            state.fieldValues[field.fieldName] = field.fieldValue || '';
+                            state.fieldValues[field.fieldName] = formInitialValue(field);
                         }
                     });
                 });
@@ -2585,7 +2752,10 @@
         };
         bindSimpleDrop('drop-zone-fillsign', input);
 
-        async function renderFillSignPage() {
+        function renderFillSignPage() {
+            return (renderFillSignPage.latest ||= latestOnly(drawFillSignPage, () => el('overlay')))();
+        }
+        async function drawFillSignPage() {
             const page = await state.pdfDoc.getPage(state.currentPage + 1);
             // Adaptive scale-to-fit, same approach as the standalone Fill Forms
             // tool, so a large-format form doesn't overflow the workspace.
@@ -2593,6 +2763,7 @@
             const availWidth = el('canvas-wrap').parentElement.clientWidth;
             state.scale = availWidth > 0 ? Math.min(availWidth / unscaled.width, 2.5) : 1.5;
             const viewport = page.getViewport({ scale: state.scale });
+            state.viewport = viewport;
             const canvas = el('canvas');
             canvas.width = viewport.width;
             canvas.height = viewport.height;
@@ -2616,49 +2787,13 @@
             // the same way the standalone Fill Forms tool does it.
             (state.fieldsByPage[state.currentPage] || []).forEach(field => {
                 if (field.hidden) return;
-                const [x1, y1, x2, y2] = field.rect;
-                const left   = x1 * state.scale;
-                const top    = canvas.height - y2 * state.scale;
-                const width  = (x2 - x1) * state.scale;
-                const height = (y2 - y1) * state.scale;
-                let fieldEl;
-
-                if (field.fieldType === 'Btn' && field.radioButton) {
-                    fieldEl = document.createElement('input');
-                    fieldEl.type = 'radio';
-                    fieldEl.name = field.fieldName;
-                    fieldEl.className = 'fillform-field';
-                    fieldEl.checked = state.fieldValues[field.fieldName] === field.exportValue;
-                    fieldEl.onchange = () => { state.fieldValues[field.fieldName] = field.exportValue; };
-                } else if (field.fieldType === 'Btn') {
-                    fieldEl = document.createElement('input');
-                    fieldEl.type = 'checkbox';
-                    fieldEl.className = 'fillform-field';
-                    fieldEl.checked = state.fieldValues[field.fieldName] === field.exportValue;
-                    fieldEl.onchange = () => { state.fieldValues[field.fieldName] = fieldEl.checked ? field.exportValue : '/Off'; };
-                } else if (field.fieldType === 'Ch') {
-                    fieldEl = document.createElement('select');
-                    fieldEl.className = 'fillform-field';
-                    (field.options || []).forEach(opt => {
-                        const o = document.createElement('option');
-                        o.value = opt.exportValue;
-                        o.textContent = opt.displayValue;
-                        fieldEl.appendChild(o);
-                    });
-                    fieldEl.value = state.fieldValues[field.fieldName] || '';
-                    fieldEl.onchange = () => { state.fieldValues[field.fieldName] = fieldEl.value; };
-                } else if (field.multiLine) {
-                    fieldEl = document.createElement('textarea');
-                    fieldEl.className = 'fillform-field';
-                    fieldEl.value = state.fieldValues[field.fieldName] || '';
-                    fieldEl.oninput = () => { state.fieldValues[field.fieldName] = fieldEl.value; };
-                } else {
-                    fieldEl = document.createElement('input');
-                    fieldEl.type = 'text';
-                    fieldEl.className = 'fillform-field';
-                    fieldEl.value = state.fieldValues[field.fieldName] || '';
-                    fieldEl.oninput = () => { state.fieldValues[field.fieldName] = fieldEl.value; };
-                }
+                // See the Fill Forms tool: the viewport accounts for rotation and crop.
+                const [vx1, vy1, vx2, vy2] = state.viewport.convertToViewportRectangle(field.rect);
+                const left   = Math.min(vx1, vx2);
+                const top    = Math.min(vy1, vy2);
+                const width  = Math.abs(vx2 - vx1);
+                const height = Math.abs(vy2 - vy1);
+                const fieldEl = buildFormControl(field, state.fieldValues);
 
                 if (fieldEl.tagName !== 'INPUT' || (fieldEl.type !== 'checkbox' && fieldEl.type !== 'radio')) {
                     fieldEl.style.fontSize = Math.max(9, Math.min(height * 0.6, 11 * state.scale)) + 'px';
@@ -2936,14 +3071,17 @@
                 updateStatus('fillsign-status', 'Please choose an image file.', 'text-red');
                 return;
             }
-            const reader = new FileReader();
-            reader.onload = () => {
-                state.uploadedDataUrl = reader.result;
+            imageFileToPng(f).then(png => {
+                state.uploadedDataUrl = png.dataUrl;
+                state.uploadedAspect  = png.aspect;
                 const preview = el('upload-preview');
                 preview.src = state.uploadedDataUrl;
                 preview.hidden = false;
-            };
-            reader.readAsDataURL(f);
+            }).catch(() => {
+                state.uploadedDataUrl = null;
+                el('upload-preview').hidden = true;
+                updateStatus('fillsign-status', 'That image could not be read. Try a PNG or JPEG.', 'text-red');
+            });
         };
 
         function captureActiveSignature() {
@@ -2977,9 +3115,7 @@
             }
             if (state.padMode === 'upload') {
                 if (!state.uploadedDataUrl) return null;
-                const img = el('upload-preview');
-                const aspect = (img.naturalWidth && img.naturalHeight) ? img.naturalWidth / img.naturalHeight : 400 / 140;
-                return { dataUrl: state.uploadedDataUrl, aspect };
+                return { dataUrl: state.uploadedDataUrl, aspect: state.uploadedAspect || 400 / 140 };
             }
             return null;
         }
@@ -3011,7 +3147,7 @@
             let saved = null;
             try { saved = localStorage.getItem(SAVED_SIG_KEY); } catch (_) {}
             if (!saved) return;
-            addSigToCurrentPage(saved, 400 / 140);
+            imageAspect(saved, 400 / 140).then(aspect => addSigToCurrentPage(saved, aspect));
         };
         el('forget-saved').onclick = () => {
             try { localStorage.removeItem(SAVED_SIG_KEY); } catch (_) {}
@@ -3188,6 +3324,9 @@
             return;
         }
         if (e.key === 'Enter') {
+            // On a focused button the browser already presses it. Pressing
+            // the tool's main button as well started its job twice.
+            if (e.target.closest('button, a, summary, [role="button"], [role="checkbox"], [tabindex]')) return;
             if (document.getElementById('workspace').style.display === 'none') return;
             const activeBtn = document.querySelector('.active-tool .primary-btn:not(:disabled)');
             if (activeBtn) activeBtn.click();

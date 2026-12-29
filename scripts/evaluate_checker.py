@@ -24,9 +24,15 @@ documents gets switched off. This script answers both, two ways.
 
    There are no answers here, only a rate: how many files are flagged, which
    ones, and why. Look at those by hand. On 200 PDFs from the GovDocs1 corpus
-   of US government documents (zip 000), this version flags 6. Each is text
+   of US government documents (zip 000), this version flags 7. Each is text
    that really can't be seen: chart labels under a white box, a caption under
-   a table. The version before it flagged 57, nearly all of them wrongly.
+   a table, place names on a map outside the part that is shown. (0.4.0
+   flagged 6: it could not read the map's page, and skipped it without
+   saying so.) The version before that flagged 57, nearly all of them wrongly.
+
+   It also prints how many files have a page that could not be read. The
+   command and the Action report those as errors, so that number is how often
+   a gate would stop on a document through no fault of its author: 0 of 200.
 
 Files are untrusted: each is checked in its own process with a time limit,
 so one that hangs or exhausts memory can't take the run down.
@@ -71,6 +77,7 @@ from core.pdf_engine import process_check_redaction
 with open(sys.argv[1], "rb") as f:
     report = json.loads(process_check_redaction(f.read()))
 print(json.dumps({"hidden": report["hidden_text_found"], "pages": report["pages"],
+                  "unchecked": report.get("unchecked_pages") or [],
                   "findings": [[f["kind"], f["page"], f["text"][:70]] for f in report["findings"]]}))
 """
 
@@ -92,12 +99,14 @@ def check(path, timeout):
 def describe(result):
     if "error" in result:
         return "could not be checked: " + result["error"]
+    unread = result.get("unchecked") or []
+    partly = f" (page {', '.join(map(str, unread))} could not be read)" if unread else ""
     if not result["hidden"]:
-        return "clean"
+        return ("not fully checked" if unread else "clean") + partly
     kinds = {}
     for kind, _page, _text in result["findings"]:
         kinds[kind] = kinds.get(kind, 0) + 1
-    return "hidden text: " + ", ".join(f"{n} x {kind}" for kind, n in sorted(kinds.items()))
+    return "hidden text: " + ", ".join(f"{n} x {kind}" for kind, n in sorted(kinds.items())) + partly
 
 
 def pdfs_in(folder):
@@ -117,7 +126,7 @@ def run_labelled(folder, timeout):
         result = check(names[name], timeout)
         expected = "bad" if name in BAD else "clean" if name in CLEAN else "no label"
         print(f"{name:42} {expected:9} {describe(result)}")
-        if "error" in result:
+        if "error" in result or result.get("unchecked"):
             problems.append(name)
         elif name in BAD:
             if result["hidden"]:
@@ -135,15 +144,24 @@ def run_labelled(folder, timeout):
 
 def run_corpus(folder, timeout, max_flagged):
     files = pdfs_in(folder)
-    flagged, errors, pages = [], [], 0
+    flagged, errors, partly, pages = [], [], [], 0
     for path in files:
         result = check(path, timeout)
         pages += result.get("pages") or 0
         if "error" in result:
             errors.append((path, result["error"]))
-        elif result["hidden"]:
+            continue
+        if result["hidden"]:
             flagged.append((path, result))
-    print(f"{len(files)} files, {pages} pages: {len(flagged)} flagged, {len(errors)} could not be checked.")
+        if result.get("unchecked"):
+            partly.append((path, result["unchecked"]))
+    # A file with a page the checker could not read is reported as an error by
+    # the command and the Action, so this number is how often a gate would
+    # stop on a document through no fault of its author.
+    print(f"{len(files)} files, {pages} pages: {len(flagged)} flagged, {len(errors)} could not be checked, "
+          f"{len(partly)} with a page that could not be read.")
+    for path, unread in partly:
+        print(f"\n{os.path.relpath(path, folder)}: page {', '.join(map(str, unread))} could not be read")
     for path, result in flagged:
         print(f"\n{os.path.relpath(path, folder)}: {describe(result)}")
         for kind, page, text in result["findings"][:5]:

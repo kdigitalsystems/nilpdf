@@ -18,7 +18,7 @@ import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from test_engine import SECRET, box, make_encrypted_pdf, make_line_pdf  # noqa: E402
+from test_engine import SECRET, box, make_encrypted_pdf, make_line_pdf, make_pdf_with_unreadable_page  # noqa: E402
 from test_package import BASE, PackageTestCase, read, source_version  # noqa: E402
 
 ACTION = yaml.safe_load(read("action.yml"))
@@ -382,6 +382,24 @@ class TestCheckStep(ActionTestCase):
         self.assertEqual(r.returncode, 1, "the unreadable file still fails the step")
         self.assertEqual(sorted(c[1]["title"] for c in r.commands), ["Hidden text in PDF", "PDF could not be checked"])
         self.assertIn("ERROR   notes.txt: not a PDF file", r.log)
+
+    def test_a_file_with_a_page_that_could_not_be_read_fails_the_step(self):
+        """A gate must not pass a file it could only partly look at."""
+        self.write("unread.pdf", make_pdf_with_unreadable_page())
+        self.addCleanup(os.remove, os.path.join(self.fx, "unread.pdf"))   # other tests list this folder
+        r = self.run_check("unread.pdf")
+        self.assertEqual(r.returncode, 1, r.log)
+        self.assertEqual(r.outputs["files-with-errors"], "1")
+        self.assertEqual(r.outputs["hidden-text-found"], "false")
+        [(name, props, message)] = r.commands
+        self.assertEqual((name, props), ("error", {"title": "PDF could not be checked", "file": "unread.pdf"}))
+        self.assertIn("page 2 could not be read", message)
+        self.assertNotIn("OK      unread.pdf", r.log)
+        self.assertIn("Could not be checked", r.summary)
+
+        lenient = self.run_check("unread.pdf", fail_on_error="false")
+        self.assertEqual(lenient.returncode, 0, lenient.log)
+        self.assertEqual([c[0] for c in lenient.commands], ["warning"])
 
     def test_empty_paths_check_nothing_and_pass(self):
         r = self.run_check("  \n\n")

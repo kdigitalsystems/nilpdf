@@ -8,11 +8,14 @@ def _ensure_py(data):
     return data.to_py() if hasattr(data, 'to_py') else data
 
 def _open_pdf(buf):
-    """Open a PdfReader without decrypting it. Falls back to strict=False on parse error."""
-    try:
-        return PdfReader(io.BytesIO(buf), strict=True)
-    except Exception:
-        return PdfReader(io.BytesIO(buf), strict=False)
+    """Open a PdfReader without decrypting it.
+
+    Always lenient. This used to try strict=True first and fall back only if
+    opening failed, but a strict reader also raises later, while pages and
+    bookmarks are being read, on flaws every viewer tolerates. Merging a real
+    government PDF with one odd bookmark failed that way.
+    """
+    return PdfReader(io.BytesIO(buf), strict=False)
 
 def _open_reader(buf, password=""):
     """Open a PdfReader, decrypting with password if needed."""
@@ -22,6 +25,14 @@ def _open_reader(buf, password=""):
         if result == 0:
             raise ValueError("Incorrect password. Please enter the correct PDF password.")
     return reader
+
+def _needs_password(buf):
+    """True if the file cannot be opened without typing a password. (Many
+    files are encrypted only to restrict printing or copying, and open with
+    an empty one.)"""
+    reader = _open_pdf(buf)
+    return bool(reader.is_encrypted) and reader.decrypt("") == 0
+
 
 def _post_progress(status_id, pct, msg):
     """Send progress update to JS main thread when running in Pyodide."""
@@ -114,6 +125,130 @@ def _compress_images(writer, quality=75, status_id="", start_pct=62, end_pct=92)
                        f"Optimising images on page {page_num + 1} of {total_pages}...")
 
 
+# ── Reading limits ─────────────────────────────────────────────────────────
+#
+# pypdf stops reading a page after two million drawing instructions, to bound
+# the work a hostile file can cause. Real documents pass that: a page holding
+# a detailed map can carry several million. Ten times the default still bounds
+# the work, to seconds per page, and reads them.
+_PARSING_BUDGET = 20_000_000
+
+
+def _with_reading_limits(fn):
+    """Run one tool with the limits above. Set per call, not once at import:
+    pypdf keeps its configuration per thread and per async task."""
+    import functools
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            from pypdf import apply_configuration
+        except ImportError:          # pypdf before 7.4 has no such limit
+            return fn(*args, **kwargs)
+        with apply_configuration(stream_parsing_work_maximum_count=_PARSING_BUDGET):
+            return fn(*args, **kwargs)
+    return run
+
+
+# ── Keeping the rest of the document ───────────────────────────────────────
+
+def _whole_document_writer(reader):
+    """A writer holding everything in `reader`, not just its pages.
+
+    Copying only the pages, which every tool here used to do, silently drops
+    whatever hangs off the document itself: bookmarks, form fields, the title
+    and author, page labels, the tags screen readers use, layers, and the
+    named destinations internal links point at. A tool that stamps a page
+    number has no business removing those.
+
+    Falls back to pages only if the document's own structure can't be copied,
+    which is better than failing: the pages are what the user came for.
+    """
+    try:
+        return PdfWriter(clone_from=reader)
+    except Exception:
+        writer = PdfWriter()
+        writer.append_pages_from_reader(reader)
+        return writer
+
+
+def _pages_writer(reader, indices):
+    """A writer holding the chosen pages of `reader`, in the order given,
+    with the bookmarks and form fields that belong to them."""
+    indices = list(indices)
+    if len(set(indices)) == len(indices):
+        try:
+            writer = PdfWriter()
+            writer.append(reader, pages=indices)
+            if len(writer.pages) == len(indices):
+                return writer
+        except Exception:
+            pass
+    writer = PdfWriter()
+    for idx in indices:
+        writer.add_page(reader.pages[idx])
+    return writer
+
+
+# ── Where things go on a page ──────────────────────────────────────────────
+
+def _page_frame(page):
+    """The page as a viewer shows it: (width, height, matrix).
+
+    `matrix` takes a point measured from the bottom-left corner of the page
+    as displayed, which is how the browser measures where the visitor clicked
+    and where "bottom centre" is, to the page's own coordinates. The two
+    differ when the page is rotated (/Rotate, about one real document in ten
+    has such a page: landscape tables, scans), when the visible area is a
+    crop box inside a larger media box, or when the media box does not start
+    at 0,0. Ignoring that put page numbers halfway up the side of landscape
+    pages and signatures off the edge.
+    """
+    def edges(box):
+        xs = sorted((float(box.left), float(box.right)))
+        ys = sorted((float(box.bottom), float(box.top)))
+        return xs[0], ys[0], xs[1], ys[1]
+
+    media = edges(page.mediabox)
+    try:
+        crop = edges(page.cropbox)
+        x0, y0 = max(media[0], crop[0]), max(media[1], crop[1])
+        x1, y1 = min(media[2], crop[2]), min(media[3], crop[3])
+        if x1 - x0 <= 0 or y1 - y0 <= 0:
+            x0, y0, x1, y1 = media
+    except Exception:
+        x0, y0, x1, y1 = media
+
+    try:
+        rotation = int(page.rotation) % 360
+    except Exception:
+        rotation = 0
+    try:
+        unit = float(page.get("/UserUnit", 1) or 1)
+    except Exception:
+        unit = 1.0
+    if unit <= 0:
+        unit = 1.0
+
+    w, h = x1 - x0, y1 - y0
+    if rotation == 90:
+        width, height, m = h, w, (0, 1, -1, 0, x1, y0)
+    elif rotation == 180:
+        width, height, m = w, h, (-1, 0, 0, -1, x1, y1)
+    elif rotation == 270:
+        width, height, m = h, w, (0, -1, 1, 0, x0, y1)
+    else:
+        width, height, m = w, h, (1, 0, 0, 1, x0, y0)
+    matrix = (m[0] / unit, m[1] / unit, m[2] / unit, m[3] / unit, m[4], m[5])
+    return width * unit, height * unit, matrix
+
+
+def _stamp_page(page, overlay_page, matrix):
+    """Draw `overlay_page`, laid out for the page as displayed, on top of `page`."""
+    from pypdf import Transformation
+    page.merge_transformed_page(overlay_page, Transformation(matrix), over=True)
+
+
 # ── Producer stamp (V8) ────────────────────────────────────────────────────
 
 def _stamp_producer(writer):
@@ -188,19 +323,103 @@ def _draw_overlay(w, h, redacts=(), texts=(), signatures=()):
     return PdfReader(buf).pages[0]
 
 
-def _merge_overlay(page, overlay_page):
-    try:
-        page.merge_page(overlay_page, over=True)
-    except TypeError:
-        page.merge_page(overlay_page)  # older pypdf without `over` param
-
-
 def _clean_field_values(values):
     """Coerce a None field value to an empty string before handing it to
     pypdf, which otherwise stringifies it to the literal text "None" and
     bakes that into the field's appearance instead of leaving it blank.
     """
     return {k: ("" if v is None else v) for k, v in values.items()}
+
+
+def _form_fields(writer):
+    """What each form field is, by name: (type, the names of its "on" states,
+    whether several options can be chosen). A field is listed under its full
+    dotted name and under its own name."""
+    found = {}
+
+    def states_of(widget):
+        normal = (widget.get("/AP") or {}).get("/N") if hasattr(widget, "get") else None
+        try:
+            return [str(k) for k in normal.get_object().keys() if str(k) != "/Off"]
+        except Exception:
+            return []
+
+    def walk(ref, prefix, ftype, flags, depth):
+        try:
+            field = ref.get_object()
+        except Exception:
+            return
+        if depth > 32 or not hasattr(field, "get"):
+            return
+        ftype = field.get("/FT", ftype)
+        flags = field.get("/Ff", flags)
+        name = field.get("/T")
+        full = prefix if name is None else (f"{prefix}.{name}" if prefix else str(name))
+        kids = field.get("/Kids") or []
+        named_kids = [k for k in kids if hasattr(k.get_object(), "get") and "/T" in k.get_object()]
+        if named_kids:
+            for kid in named_kids:
+                walk(kid, full, ftype, flags, depth + 1)
+            return
+        states = []
+        for widget in ([field] if not kids else [k.get_object() for k in kids]):
+            for state in states_of(widget):
+                if state not in states:
+                    states.append(state)
+        try:
+            flags = int(flags or 0)
+        except Exception:
+            flags = 0
+        kind = (str(ftype), states, bool(flags & (1 << 21)), bool(flags & (1 << 16)))
+        found[full] = kind
+        if name is not None:
+            found.setdefault(str(name), kind)
+
+    form = writer._root_object.get("/AcroForm")
+    try:
+        for ref in (form.get_object().get("/Fields") or []):
+            walk(ref, "", None, 0, 0)
+    except Exception:
+        pass
+    return found
+
+
+def _form_values(writer, values):
+    """The values as pypdf needs them, from what a form on screen naturally
+    sends.
+
+    A tick box or radio button is set by naming one of its states, with the
+    slash a PDF name has: "/Yes". A browser reads the same state back as
+    "Yes", and that is what the page sent, so ticking a box did nothing and
+    every box already ticked came back empty. A drop-down's value arrives as a
+    list, which pypdf accepts for a list box and crashes on for a drop-down.
+    """
+    fields = _form_fields(writer)
+    out = {}
+    for name, value in _clean_field_values(values).items():
+        kind = fields.get(name)
+        if kind is None:
+            out[name] = value
+            continue
+        ftype, states, multi, push_button = kind
+        if ftype == "/Btn":
+            if push_button or not states:
+                continue                      # a button to press has no value to set
+            if isinstance(value, bool):
+                value = states[0] if value else "/Off"
+            else:
+                value = str(value).strip()
+                if value in ("", "Off", "/Off"):
+                    value = "/Off"
+                elif not value.startswith("/"):
+                    value = "/" + value
+        elif isinstance(value, (list, tuple)):
+            if ftype == "/Ch" and multi:
+                value = [str(v) for v in value]
+            else:
+                value = str(value[0]) if value else ""
+        out[name] = value
+    return out
 
 
 def _flatten_form_fields(writer):
@@ -223,9 +442,10 @@ def _flatten_form_fields(writer):
 # ── Existing tools ─────────────────────────────────────────────────────────
 
 def process_compress(js_buf, status_id="", password=""):
-    reader = _open_reader(_ensure_py(js_buf), password)
-    writer = PdfWriter()
-    writer.append_pages_from_reader(reader)
+    buf = _ensure_py(js_buf)
+    reader = _open_reader(buf, password)
+    was_encrypted = reader.is_encrypted
+    writer = _whole_document_writer(reader)
 
     import gc
     total = len(writer.pages)
@@ -239,12 +459,26 @@ def process_compress(js_buf, status_id="", password=""):
             gc.collect()
 
     _compress_images(writer, status_id=status_id, start_pct=62, end_pct=92)
+    _post_progress(status_id, 93, "Removing duplicates...")
+    try:
+        # Store once what the file holds several copies of (the same font or
+        # logo on every page), and drop what nothing refers to.
+        writer.compress_identical_objects(remove_duplicates=True, remove_unreferenced=True)
+    except Exception:
+        pass
     _post_progress(status_id, 95, "Writing output...")
     _stamp_producer(writer)
 
     out_stream = io.BytesIO()
     writer.write(out_stream)
-    return out_stream.getvalue()
+    out = out_stream.getvalue()
+    # Many real PDFs are already packed more tightly than pypdf can write
+    # them, and came back larger. A compressor must never do that: hand the
+    # original back untouched. The exception is an original that needs a
+    # password to open, since the result is expected to open without one.
+    if len(out) >= len(buf) and not (was_encrypted and _needs_password(buf)):
+        return bytes(buf)
+    return out
 
 
 _ANONYMIZE_FIELD_LABELS = {
@@ -253,36 +487,122 @@ _ANONYMIZE_FIELD_LABELS = {
     "/CreationDate": "Creation date", "/ModDate": "Modification date",
 }
 
+# Annotation types whose /T entry is the name of the person who made them.
+# (On a form field /T is the field's name, and on a movie or screen
+# annotation its title, so those are left alone.)
+_AUTHORED_ANNOTATIONS = frozenset((
+    "/Text", "/FreeText", "/Line", "/Square", "/Circle", "/Polygon", "/PolyLine",
+    "/Highlight", "/Underline", "/Squiggly", "/StrikeOut", "/Stamp", "/Caret",
+    "/Ink", "/Popup", "/FileAttachment", "/Sound", "/Redact",
+))
+
+
+def _scrub_identity(writer):
+    """Remove what says who worked on a document, with what, and when, from
+    everywhere it is kept, not only the document's own properties.
+
+    Measured on 266 real PDFs, clearing the properties alone left the names
+    of the people who wrote comments in 7 files, XMP metadata attached to
+    pages and images in 11, and the editing program's private data and
+    timestamps in 6. Returns how many of each were removed.
+    """
+    from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
+
+    removed = {"xmp": 0, "authors": 0, "app_data": 0, "timestamps": 0}
+
+    def unlink(holder, key):
+        # Removing the entry is not enough when it points at a separate
+        # object: a writer saves every object it holds, linked or not, so the
+        # "removed" metadata would still be in the file. Empty the object too.
+        target = holder.raw_get(key)          # holder[key] would follow the reference
+        del holder[key]
+        if isinstance(target, IndirectObject):
+            try:
+                target = target.get_object()
+                if hasattr(target, "_data"):
+                    target._data = b""          # a stream's bytes, however they were encoded
+                target.clear()
+            except Exception:
+                pass
+
+    seen, stack = set(), [writer._root_object]
+    while stack:
+        obj = stack.pop()
+        if isinstance(obj, IndirectObject):
+            key = (obj.idnum, obj.generation)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                obj = obj.get_object()
+            except Exception:
+                continue
+        if isinstance(obj, DictionaryObject):
+            if "/Metadata" in obj:
+                unlink(obj, "/Metadata")
+                removed["xmp"] += 1
+            if "/PieceInfo" in obj:
+                unlink(obj, "/PieceInfo")
+                removed["app_data"] += 1
+            if "/LastModified" in obj:
+                unlink(obj, "/LastModified")
+                removed["timestamps"] += 1
+            if "/Rect" in obj and "/Subtype" in obj:          # an annotation
+                if str(obj.get("/Subtype")) in _AUTHORED_ANNOTATIONS and "/T" in obj:
+                    unlink(obj, "/T")
+                    removed["authors"] += 1
+                for stamp in ("/M", "/CreationDate"):
+                    if stamp in obj:
+                        unlink(obj, stamp)
+                        removed["timestamps"] += 1
+            stack.extend(value for key, value in obj.items() if key != "/Parent")
+        elif isinstance(obj, ArrayObject):
+            stack.extend(obj)
+    return removed
+
 
 def process_anonymize(js_buf, status_id="", password=""):
     import json
     _post_progress(status_id, 5, "Reading PDF...")
     reader = _open_reader(_ensure_py(js_buf), password)
-    writer = PdfWriter()
-    total = max(len(reader.pages), 1)
 
     existing = dict(reader.metadata) if reader.metadata else {}
     removed_fields = [
         label for field, label in _ANONYMIZE_FIELD_LABELS.items()
         if str(existing.get(field, "") or "").strip()
     ]
-    had_xmp = "/Metadata" in reader.trailer.get("/Root", {})
+    if any(str(value or "").strip() for field, value in existing.items() if field not in _ANONYMIZE_FIELD_LABELS):
+        removed_fields.append("Custom document properties")
 
-    for i, page in enumerate(reader.pages):
-        writer.add_page(page)
-        _post_progress(status_id, int(5 + (i + 1) / total * 80), f"Copying page {i + 1} of {total}...")
-    _post_progress(status_id, 90, "Clearing metadata...")
-    writer.add_metadata({
+    _post_progress(status_id, 30, "Copying document...")
+    writer = _whole_document_writer(reader)
+    _post_progress(status_id, 70, "Clearing metadata...")
+    # Replace the properties outright: adding to them would keep any custom
+    # entries (a company name, the source file's path) the original carried.
+    writer.metadata = {
         "/Author": "", "/Creator": "", "/Producer": "NilPDF (Private)",
         "/Subject": "", "/Title": "", "/Keywords": "",
         "/CreationDate": "D:19700101000000Z", "/ModDate": "D:19700101000000Z"
-    })
+    }
+    # The file identifier stays the same across every copy saved from one
+    # original, which ties an anonymised copy back to it. pypdf has no public
+    # way to drop it (generating a new one keeps the first half), so this
+    # reaches into the writer; TestAnonymizeEverywhere fails if that stops working.
+    writer._file_identifiers = None
+    removed = _scrub_identity(writer)
+    # Drop the emptied objects, and anything that only they referred to.
+    # Best effort: what mattered was emptied above.
     try:
-        writer._root_object.pop("/Metadata", None)
-        if had_xmp:
-            removed_fields.append("Embedded XMP metadata")
+        writer.compress_identical_objects(remove_duplicates=False, remove_unreferenced=True)
     except Exception:
         pass
+    for count, label in ((removed["xmp"], "Embedded XMP metadata"),
+                         (removed["authors"], "Comment author names"),
+                         (removed["app_data"], "Editing-program data"),
+                         (removed["timestamps"], "Edit timestamps")):
+        if count:
+            removed_fields.append(label)
+
     _post_progress(status_id, 96, "Writing output...")
     out_stream = io.BytesIO()
     writer.write(out_stream)
@@ -309,16 +629,14 @@ def process_merge(js_buffers, status_id="", password=""):
 
 def process_split(js_buf, page_indices, status_id="", password=""):
     reader = _open_reader(_ensure_py(js_buf), password)
-    writer = PdfWriter()
-    indices = _ensure_py(page_indices)
+    indices = list(_ensure_py(page_indices))
     total_pages = len(reader.pages)
 
     out_of_range = [idx + 1 for idx in indices if not (0 <= idx < total_pages)]
     if out_of_range:
         raise ValueError(f"Page(s) {out_of_range} don't exist: this PDF has {total_pages} page(s).")
 
-    for idx in indices:
-        writer.add_page(reader.pages[idx])
+    writer = _pages_writer(reader, indices)
     _stamp_producer(writer)
     out_stream = io.BytesIO()
     writer.write(out_stream)
@@ -341,9 +659,7 @@ def process_split_ranges(js_buf, ranges_list, status_id="", password=""):
                 raise ValueError(
                     f"Range {i + 1}: page(s) {out_of_range} don't exist, this PDF has {total_pages} page(s)."
                 )
-            part_writer = PdfWriter()
-            for idx in indices:
-                part_writer.add_page(reader.pages[idx])
+            part_writer = _pages_writer(reader, indices)
             _stamp_producer(part_writer)
             part_stream = io.BytesIO()
             part_writer.write(part_stream)
@@ -364,9 +680,7 @@ def process_reorder(js_buf, new_order, status_id="", password=""):
     if out_of_range:
         raise ValueError(f"Page(s) {out_of_range} don't exist, this PDF has {total_pages} page(s).")
 
-    writer = PdfWriter()
-    for idx in order:
-        writer.add_page(reader.pages[idx])
+    writer = _pages_writer(reader, order)
     _stamp_producer(writer)
     out_stream = io.BytesIO()
     writer.write(out_stream)
@@ -425,7 +739,6 @@ def process_bulk(action, file_names, js_buffers, status_id="", password=""):
 def process_rotate(js_buf, degrees, page_indices, status_id="", password=""):
     """Rotate specific pages (or all pages if page_indices is empty)."""
     reader = _open_reader(_ensure_py(js_buf), password)
-    writer = PdfWriter()
     total = len(reader.pages)
     indices_set = set(_ensure_py(page_indices))
     rotate_all = len(indices_set) == 0
@@ -435,10 +748,10 @@ def process_rotate(js_buf, degrees, page_indices, status_id="", password=""):
         if out_of_range:
             raise ValueError(f"Page(s) {out_of_range} don't exist, this PDF has {total} page(s).")
 
-    for i, page in enumerate(reader.pages):
+    writer = _whole_document_writer(reader)
+    for i, page in enumerate(writer.pages):
         if rotate_all or i in indices_set:
             page.rotate(int(degrees))
-        writer.add_page(page)
         _post_progress(status_id, int((i + 1) / total * 90), f"Rotating page {i + 1} of {total}...")
 
     _stamp_producer(writer)
@@ -457,13 +770,10 @@ def process_remove_pages(js_buf, page_indices, status_id="", password=""):
     if out_of_range:
         raise ValueError(f"Page(s) {out_of_range} don't exist: this PDF has {total} page(s).")
 
-    writer = PdfWriter()
-    for i, page in enumerate(reader.pages):
-        if i not in indices_to_remove:
-            writer.add_page(page)
-
-    if len(writer.pages) == 0:
+    kept = [i for i in range(total) if i not in indices_to_remove]
+    if not kept:
         raise ValueError("Cannot remove all pages, at least one page must remain.")
+    writer = _pages_writer(reader, kept)
 
     _stamp_producer(writer)
     out = io.BytesIO()
@@ -477,12 +787,22 @@ def process_extract_text(js_buf, status_id="", password=""):
     total = len(reader.pages)
     parts = []
 
+    unreadable = 0
     for i, page in enumerate(reader.pages):
         _post_progress(status_id, int((i + 1) / total * 90), f"Extracting page {i + 1} of {total}...")
-        text = page.extract_text() or ""
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            # Say so in the output: a missing page with no note reads as a
+            # page that had no text.
+            unreadable += 1
+            parts.append(f"--- Page {i + 1} ---\n(This page could not be read.)")
+            continue
         if text.strip():
             parts.append(f"--- Page {i + 1} ---\n{text.strip()}")
 
+    if unreadable == total:
+        raise ValueError("None of this PDF's pages could be read.")
     result = "\n\n".join(parts) if parts else "(No extractable text found in this PDF.)"
     return result.encode("utf-8")
 
@@ -496,14 +816,12 @@ def process_watermark(js_buf, text, opacity, status_id="", password=""):
         raise ImportError("Watermark requires reportlab. Please reload the page.")
 
     reader = _open_reader(_ensure_py(js_buf), password)
-    writer = PdfWriter()
-    writer.append_pages_from_reader(reader)
+    writer = _whole_document_writer(reader)
     total = len(writer.pages)
 
     for i in range(total):
         page = writer.pages[i]
-        w = float(page.mediabox.width)
-        h = float(page.mediabox.height)
+        w, h, matrix = _page_frame(page)
 
         overlay_buf = io.BytesIO()
         c = rl_canvas.Canvas(overlay_buf, pagesize=(w, h))
@@ -518,11 +836,7 @@ def process_watermark(js_buf, text, opacity, status_id="", password=""):
         c.save()
         overlay_buf.seek(0)
 
-        overlay_page = PdfReader(overlay_buf).pages[0]
-        try:
-            page.merge_page(overlay_page, over=True)
-        except TypeError:
-            page.merge_page(overlay_page)  # older pypdf without `over` param
+        _stamp_page(page, PdfReader(overlay_buf).pages[0], matrix)
         _post_progress(status_id, int((i + 1) / total * 90), f"Watermarking page {i + 1} of {total}...")
 
     _stamp_producer(writer)
@@ -540,8 +854,7 @@ def process_add_page_numbers(js_buf, position, start_num, status_id="", password
         raise ImportError("Page numbers require reportlab. Please reload the page.")
 
     reader = _open_reader(_ensure_py(js_buf), password)
-    writer = PdfWriter()
-    writer.append_pages_from_reader(reader)
+    writer = _whole_document_writer(reader)
     total = len(writer.pages)
     start = int(start_num) if start_num else 1
     pos = str(position) if position else "bottom-center"
@@ -550,8 +863,7 @@ def process_add_page_numbers(js_buf, position, start_num, status_id="", password
 
     for i in range(total):
         page = writer.pages[i]
-        w = float(page.mediabox.width)
-        h = float(page.mediabox.height)
+        w, h, matrix = _page_frame(page)
 
         overlay_buf = io.BytesIO()
         c = rl_canvas.Canvas(overlay_buf, pagesize=(w, h))
@@ -571,11 +883,7 @@ def process_add_page_numbers(js_buf, position, start_num, status_id="", password
         c.save()
         overlay_buf.seek(0)
 
-        overlay_page = PdfReader(overlay_buf).pages[0]
-        try:
-            page.merge_page(overlay_page, over=True)
-        except TypeError:
-            page.merge_page(overlay_page)
+        _stamp_page(page, PdfReader(overlay_buf).pages[0], matrix)
         _post_progress(status_id, int((i + 1) / total * 90), f"Numbering page {i + 1} of {total}...")
 
     _stamp_producer(writer)
@@ -592,8 +900,7 @@ def _add_footer(writer, credit_text="Processed with NilPDF.com"):
     except ImportError:
         return
     for page in writer.pages:
-        w = float(page.mediabox.width)
-        h = float(page.mediabox.height)
+        w, h, matrix = _page_frame(page)
         buf = io.BytesIO()
         c = rl_canvas.Canvas(buf, pagesize=(w, h))
         c.setFont("Helvetica", 8)
@@ -601,19 +908,14 @@ def _add_footer(writer, credit_text="Processed with NilPDF.com"):
         c.drawCentredString(w / 2, 10, str(credit_text))
         c.save()
         buf.seek(0)
-        overlay = PdfReader(buf).pages[0]
-        try:
-            page.merge_page(overlay, over=True)
-        except TypeError:
-            page.merge_page(overlay)
+        _stamp_page(page, PdfReader(buf).pages[0], matrix)
 
 
 def process_add_footer(js_buf, status_id="", password=""):
     """Add a small 'Processed with NilPDF.com' credit line to every page."""
     buf = _ensure_py(js_buf)
     reader = _open_reader(buf, password)
-    writer = PdfWriter()
-    writer.append_pages_from_reader(reader)
+    writer = _whole_document_writer(reader)
     _post_progress(status_id, 50, "Adding footer credit…")
     _add_footer(writer)
     _stamp_producer(writer)
@@ -658,9 +960,10 @@ def process_edit(js_buf, edits, status_id="", password=""):
     `edits` is a list of dicts, each shaped like one of:
       {"page": int, "type": "redact", "x": float, "y": float, "width": float, "height": float}
       {"page": int, "type": "text", "x": float, "y": float, "text": str, "size": float}
-    Coordinates are PDF points with the origin at the bottom-left of the page
-    (reportlab's coordinate system) — the caller is responsible for converting
-    from canvas/screen pixel coordinates before sending.
+    Coordinates are points measured from the bottom-left corner of the page
+    as it is displayed, so for a rotated or cropped page they are what the
+    visitor saw, not the page's internal coordinates; _page_frame converts.
+    The caller converts from canvas/screen pixels to points before sending.
     """
     try:
         import reportlab  # noqa: F401 — presence check only; _draw_overlay imports what it needs
@@ -668,8 +971,7 @@ def process_edit(js_buf, edits, status_id="", password=""):
         raise ImportError("Edit requires reportlab. Please reload the page.")
 
     reader = _open_reader(_ensure_py(js_buf), password)
-    writer = PdfWriter()
-    writer.append_pages_from_reader(reader)
+    writer = _whole_document_writer(reader)
     total = len(writer.pages)
 
     edits_by_page = {}
@@ -682,13 +984,12 @@ def process_edit(js_buf, edits, status_id="", password=""):
         page_edits = edits_by_page.get(i)
         if page_edits:
             page = writer.pages[i]
-            w = float(page.mediabox.width)
-            h = float(page.mediabox.height)
+            w, h, matrix = _page_frame(page)
             redacts = [e for e in page_edits if e.get("type") == "redact"]
             texts = [e for e in page_edits if e.get("type") == "text"]
             overlay_page = _draw_overlay(w, h, redacts=redacts, texts=texts)
             if overlay_page is not None:
-                _merge_overlay(page, overlay_page)
+                _stamp_page(page, overlay_page, matrix)
 
         _post_progress(status_id, int((i + 1) / total * 90), f"Editing page {i + 1} of {total}...")
 
@@ -733,9 +1034,10 @@ def process_redact(js_buf, page_images, status_id="", password=""):
     for i in range(total):
         raw = images.get(i)
         if raw is not None:
-            page = reader.pages[i]
-            w = float(page.mediabox.width)
-            h = float(page.mediabox.height)
+            # The image is the page as the browser displayed it, so the new
+            # page takes that shape. Using the media box squashed landscape
+            # (rotated) pages into portrait and stretched cropped ones.
+            w, h, _matrix = _page_frame(reader.pages[i])
             raw_str = str(raw)
             if raw_str.startswith("data:") and "," in raw_str:
                 raw_str = raw_str.split(",", 1)[1]
@@ -767,9 +1069,9 @@ def process_sign(js_buf, signatures, status_id="", password=""):
     `signatures` is a list of dicts:
       {"page": int, "x": float, "y": float, "width": float, "height": float, "image": str}
     `image` is a base64-encoded PNG (with or without a "data:image/png;base64,"
-    prefix); transparency is preserved. Coordinates are PDF points with the
-    origin at the bottom-left of the page. The caller converts from
-    canvas/screen pixel coordinates before sending. A signature with
+    prefix); transparency is preserved. Coordinates are points measured from
+    the bottom-left corner of the page as displayed (see process_edit). The
+    caller converts from canvas/screen pixels before sending. A signature with
     unreadable image data is skipped rather than failing the whole document.
     """
     try:
@@ -778,8 +1080,7 @@ def process_sign(js_buf, signatures, status_id="", password=""):
         raise ImportError("Sign requires reportlab. Please reload the page.")
 
     reader = _open_reader(_ensure_py(js_buf), password)
-    writer = PdfWriter()
-    writer.append_pages_from_reader(reader)
+    writer = _whole_document_writer(reader)
     total = len(writer.pages)
 
     sigs_by_page = {}
@@ -792,11 +1093,10 @@ def process_sign(js_buf, signatures, status_id="", password=""):
         page_sigs = sigs_by_page.get(i)
         if page_sigs:
             page = writer.pages[i]
-            w = float(page.mediabox.width)
-            h = float(page.mediabox.height)
+            w, h, matrix = _page_frame(page)
             overlay_page = _draw_overlay(w, h, signatures=page_sigs)
             if overlay_page is not None:
-                _merge_overlay(page, overlay_page)
+                _stamp_page(page, overlay_page, matrix)
 
         _post_progress(status_id, int((i + 1) / total * 90), f"Signing page {i + 1} of {total}...")
 
@@ -816,14 +1116,13 @@ def process_fill_form(js_buf, field_values, flatten=False, status_id="", passwor
     removed entirely, so the result is no longer editable as a form.
     """
     reader = _open_reader(_ensure_py(js_buf), password)
-    writer = PdfWriter()
-    writer.append(reader)
+    writer = _whole_document_writer(reader)
 
     if "/AcroForm" not in writer._root_object:
         raise ValueError("This PDF has no fillable form fields.")
 
     _post_progress(status_id, 20, "Filling form fields...")
-    values = _clean_field_values(dict(_ensure_py(field_values) or {}))
+    values = _form_values(writer, dict(_ensure_py(field_values) or {}))
     try:
         writer.update_page_form_field_values(None, values, auto_regenerate=not flatten, flatten=bool(flatten))
     except Exception as exc:
@@ -854,8 +1153,7 @@ def process_protect(js_buf, new_password, status_id="", password=""):
 
     reader = _open_reader(_ensure_py(js_buf), password)
     _post_progress(status_id, 20, "Reading PDF...")
-    writer = PdfWriter()
-    writer.append_pages_from_reader(reader)
+    writer = _whole_document_writer(reader)
 
     _stamp_producer(writer)
     _post_progress(status_id, 60, "Encrypting with AES-256...")
@@ -900,8 +1198,7 @@ def process_unlock(js_buf, status_id="", password=""):
         )
 
     _post_progress(status_id, 40, "Removing encryption...")
-    writer = PdfWriter()
-    writer.append_pages_from_reader(reader)
+    writer = _whole_document_writer(reader)
 
     total = max(len(writer.pages), 1)
     _post_progress(status_id, 80, f"Rebuilding {total} page(s)...")
@@ -935,13 +1232,13 @@ def process_fill_and_sign(js_buf, field_values, edits, signatures, flatten=False
         raise ImportError("Fill & Sign requires reportlab. Please reload the page.")
 
     reader = _open_reader(_ensure_py(js_buf), password)
-    writer = PdfWriter()
-    writer.append(reader)
+    writer = _whole_document_writer(reader)
 
-    values = _clean_field_values(dict(_ensure_py(field_values) or {}))
+    values = dict(_ensure_py(field_values) or {})
     if values:
         if "/AcroForm" not in writer._root_object:
             raise ValueError("This PDF has no fillable form fields.")
+        values = _form_values(writer, values)
         _post_progress(status_id, 15, "Filling form fields...")
         try:
             writer.update_page_form_field_values(None, values, auto_regenerate=not flatten, flatten=bool(flatten))
@@ -968,11 +1265,10 @@ def process_fill_and_sign(js_buf, field_values, edits, signatures, flatten=False
         page_sigs = sigs_by_page.get(i) or []
         if page_texts or page_sigs:
             page = writer.pages[i]
-            w = float(page.mediabox.width)
-            h = float(page.mediabox.height)
+            w, h, matrix = _page_frame(page)
             overlay_page = _draw_overlay(w, h, texts=page_texts, signatures=page_sigs)
             if overlay_page is not None:
-                _merge_overlay(page, overlay_page)
+                _stamp_page(page, overlay_page, matrix)
 
         _post_progress(status_id, int((i + 1) / total * 90), f"Applying page {i + 1} of {total}...")
 
@@ -1829,7 +2125,7 @@ def process_check_redaction(js_buf, status_id="", password=""):
     buf = bytes(_ensure_py(js_buf))
     reader = _open_reader(buf, password)
     total = max(len(reader.pages), 1)
-    findings, final_text, invisible_pages = [], [], []
+    findings, final_text, invisible_pages, unchecked = [], [], [], []
 
     for page_no, page in enumerate(reader.pages, start=1):
         _post_progress(status_id, int(page_no / total * 80), f"Checking page {page_no} of {total}...")
@@ -1837,6 +2133,9 @@ def process_check_redaction(js_buf, status_id="", password=""):
         try:
             texts, layers, final_text[-1] = _page_paint_events(page)
         except Exception:
+            # Not the same as clean. Skipping it silently, as this did, let a
+            # page nobody had looked at count towards "no hidden text found".
+            unchecked.append(page_no)
             continue
         found, behind_picture = _text_findings(texts, layers, page_no)
         findings += found
@@ -1863,6 +2162,7 @@ def process_check_redaction(js_buf, status_id="", password=""):
         "findings": findings[:200],
         "metadata": meta,
         "invisible_text_pages": invisible_pages,
+        "unchecked_pages": unchecked,
         "limitations": [
             "Text that was never in the file as text, such as a scanned image with a black bar burned into it, "
             "can't be checked this way; its pixels are simply gone or simply there.",
@@ -1874,3 +2174,10 @@ def process_check_redaction(js_buf, status_id="", password=""):
     }
     _post_progress(status_id, 99, "Done.")
     return json.dumps(report, ensure_ascii=False).encode("utf-8")
+
+
+# Every tool runs with the reading limits above, including any added later.
+for _name, _tool in list(globals().items()):
+    if _name.startswith("process_") and callable(_tool):
+        globals()[_name] = _with_reading_limits(_tool)
+del _name, _tool

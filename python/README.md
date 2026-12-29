@@ -24,7 +24,7 @@ machine.** The tool makes no network requests and sends nothing anywhere,
 which matters most for exactly the documents you'd want to check.
 
 ```console
-$ pip install git+https://github.com/kdigitalsystems/nilpdf@v0.4.0
+$ pip install git+https://github.com/kdigitalsystems/nilpdf@v0.4.1
 $ nilpdf check-redaction filing.pdf
 HIDDEN  filing.pdf: hidden text in 1 place
   page 1, hidden under a box: Page 1. SSN SECRET-123-45-6789
@@ -32,7 +32,7 @@ HIDDEN  filing.pdf: hidden text in 1 place
 ```
 
 To try it once without installing anything:
-`uvx --from git+https://github.com/kdigitalsystems/nilpdf@v0.4.0 nilpdf check-redaction filing.pdf`
+`uvx --from git+https://github.com/kdigitalsystems/nilpdf@v0.4.1 nilpdf check-redaction filing.pdf`
 
 Prefer a browser? The same check runs at
 [nilpdf.com/check-pdf-redaction](https://nilpdf.com/check-pdf-redaction/), also
@@ -55,7 +55,7 @@ nilpdf check-redaction -v filing.pdf             # also show title, author and o
 |---|---|
 | `0` | Every file was checked and none has hidden text |
 | `1` | At least one file has hidden text |
-| `2` | No hidden text found, but a file couldn't be checked (unreadable, not a PDF, wrong password), or the arguments were wrong |
+| `2` | No hidden text found, but a file couldn't be checked (unreadable, not a PDF, wrong password) or has a page that couldn't be read, or the arguments were wrong |
 
 ### In CI
 
@@ -73,7 +73,7 @@ See [the action's documentation](https://github.com/kdigitalsystems/nilpdf#githu
 for its inputs and outputs. Anywhere else, the exit code does the work:
 
 ```yaml
-- run: pip install git+https://github.com/kdigitalsystems/nilpdf@v0.4.0
+- run: pip install git+https://github.com/kdigitalsystems/nilpdf@v0.4.1
 - run: nilpdf check-redaction published/
 ```
 
@@ -83,7 +83,7 @@ for its inputs and outputs. Anywhere else, the exit code does the work:
 # .pre-commit-config.yaml
 repos:
   - repo: https://github.com/kdigitalsystems/nilpdf
-    rev: v0.4.0
+    rev: v0.4.1
     hooks:
       - id: check-redaction
 ```
@@ -107,10 +107,14 @@ page's bottom-left corner. The report also lists document `metadata` (title, aut
 and so on, which can reveal information too) and any pages with an invisible
 OCR text layer.
 
+`unchecked_pages` lists pages that could not be read, and so were not checked.
+When it is not empty, `hidden_text_found: False` does not mean the file is
+clean; the command line reports such a file as an error.
+
 The engine behind the website's other tools (merge, split, compress, redact,
 sign and more) is available as `nilpdf.engine`. Those tools need Pillow and
 reportlab, which the `full` extra adds:
-`pip install "nilpdf[full] @ git+https://github.com/kdigitalsystems/nilpdf@v0.4.0"`.
+`pip install "nilpdf[full] @ git+https://github.com/kdigitalsystems/nilpdf@v0.4.1"`.
 
 ## How it works, and what it can't see
 

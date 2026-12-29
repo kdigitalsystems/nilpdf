@@ -205,8 +205,37 @@ class TestCompress(unittest.TestCase):
         self.assertEqual(len(read_pdf(result).pages), 3)
 
     def test_stamps_producer(self):
-        result = process_compress(make_pdf(1))
+        result = process_compress(make_pdf_with_raw_image())
         self.assertIn("NilPDF", producer_of(result))
+
+    def test_never_returns_a_larger_file(self):
+        """About one real PDF in ten is already packed more tightly than pypdf
+        writes it. Those used to come back bigger, under the name
+        "_compressed.pdf"."""
+        objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+                   b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]>>"]
+        original, offsets = b"%PDF-1.4\n", []
+        for number, body in enumerate(objects, start=1):
+            offsets.append(len(original))
+            original += b"%d 0 obj%sendobj\n" % (number, body)
+        xref = len(original)
+        original += b"xref\n0 4\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+        original += b"trailer<</Size 4/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % xref
+        self.assertEqual(len(read_pdf(original).pages), 1, "fixture must be a readable PDF")
+
+        writer = PdfWriter(clone_from=read_pdf(original))
+        rewritten = io.BytesIO()
+        writer.write(rewritten)
+        self.assertGreater(len(rewritten.getvalue()), len(original), "fixture: rewriting it must make it bigger")
+
+        result = process_compress(original)
+        self.assertEqual(result, original, "a file that can't be made smaller is handed back untouched")
+
+    def test_an_encrypted_file_is_rewritten_even_if_not_smaller(self):
+        """The result is expected to open without the password, so the
+        original can't be handed back."""
+        result = process_compress(make_encrypted_pdf(password="x"), password="x")
+        self.assertFalse(read_pdf(result).is_encrypted)
 
     def test_wrong_password_raises(self):
         with self.assertRaises(ValueError):
@@ -1612,3 +1641,684 @@ class TestCheckRedactionOnRealStructures(unittest.TestCase):
         self.assertEqual(e._text_findings(texts, [cover], 1)[0], [])
         readable = [(1, "fifteen letters", points, (0.0, 0.0, 0.0), False, 12.0)]
         self.assertEqual(len(e._text_findings(readable, [cover], 1)[0]), 1)
+
+
+
+# ── What real documents carry besides their pages ─────────────────────────
+#
+# Every case below was found by running the tools on 268 PDFs nobody here
+# made (court filings, pypdf's sample files, 200 US government documents) and
+# looking at what came out.
+
+def make_document(pages=3, with_image=False):
+    """A document with what real ones have besides pages: bookmarks, a title
+    and author, a form field, page labels and a language."""
+    from pypdf.generic import NameObject, TextStringObject
+    from reportlab.pdfgen import canvas as rl_canvas
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=(612, 792), pageCompression=0 if with_image else 1)
+    for n in range(pages):
+        c.setFont("Helvetica", 12)
+        c.drawString(72, 720, f"Body of page {n + 1}")
+        if n == 0:
+            c.acroForm.textfield(name="name_field", x=150, y=600, width=200, height=20, value="")
+        if with_image:
+            for k in range(400):                      # compressible content
+                c.drawString(72, 700 - (k % 50) * 12, "filler " * 12)
+        c.showPage()
+    c.save()
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(buf.getvalue())))
+    for n in range(pages):
+        writer.add_outline_item(f"Chapter {n + 1}", n)
+    writer.add_metadata({"/Title": "Annual report", "/Author": "Jane Roe", "/Company": "RoeCo Holdings"})
+    writer.set_page_label(0, pages - 1, style="/r")
+    writer._root_object[NameObject("/Lang")] = TextStringObject("en-GB")
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def document_facts(data, password=None):
+    reader = read_pdf(data)
+    if reader.is_encrypted:
+        reader.decrypt(password or "")
+
+    def titles(items):
+        out = []
+        for item in items:
+            out += titles(item) if isinstance(item, list) else [item.title]
+        return out
+    meta = reader.metadata or {}
+    return {
+        "bookmarks": titles(reader.outline),
+        "fields": sorted((reader.get_fields() or {}).keys()),
+        "title": meta.get("/Title"),
+        "author": meta.get("/Author"),
+        "labels": reader.page_labels,
+        "language": reader.trailer["/Root"].get("/Lang"),
+    }
+
+
+class TestToolsKeepTheDocument(unittest.TestCase):
+    """A tool that stamps a page number has no business removing the
+    bookmarks. Every one of these used to copy the pages and nothing else."""
+
+    WHOLE = {
+        "bookmarks": ["Chapter 1", "Chapter 2", "Chapter 3"], "fields": ["name_field"],
+        "title": "Annual report", "author": "Jane Roe", "labels": ["i", "ii", "iii"], "language": "en-GB",
+    }
+
+    def test_fixture_has_everything(self):
+        self.assertEqual(document_facts(make_document()), self.WHOLE)
+
+    def test_whole_document_tools_keep_bookmarks_fields_title_labels_and_language(self):
+        doc = make_document()
+        sig = {"page": 0, "x": 50, "y": 50, "width": 80, "height": 30, "image": make_signature_png_base64()}
+        note = {"page": 0, "type": "text", "x": 60, "y": 100, "text": "note", "size": 12}
+        tools = {
+            "rotate": lambda: process_rotate(doc, 90, []),
+            "watermark": lambda: process_watermark(doc, "DRAFT", 0.3),
+            "page numbers": lambda: process_add_page_numbers(doc, "bottom-center", 1),
+            "footer": lambda: process_add_footer(doc),
+            "edit": lambda: process_edit(doc, [note]),
+            "sign": lambda: process_sign(doc, [sig]),
+            "fill form": lambda: process_fill_form(doc, {"name_field": "Ada"}),
+            "fill and sign": lambda: process_fill_and_sign(doc, {"name_field": "Ada"}, [note], [sig]),
+            "compress": lambda: process_compress(make_document(with_image=True)),
+        }
+        for name, run in tools.items():
+            with self.subTest(tool=name):
+                self.assertEqual(document_facts(run()), self.WHOLE)
+
+    def test_compress_fixture_really_is_rewritten(self):
+        """Otherwise the compress case above passes by returning its input."""
+        doc = make_document(with_image=True)
+        self.assertLess(len(process_compress(doc)), len(doc))
+
+    def test_protect_and_unlock_keep_them_too(self):
+        protected = process_protect(make_document(), "pw")
+        self.assertEqual(document_facts(protected, "pw"), self.WHOLE)
+        self.assertEqual(document_facts(process_unlock(protected, password="pw")), self.WHOLE)
+
+    def test_taking_pages_out_keeps_the_bookmarks_of_the_pages_kept(self):
+        doc = make_document()
+        self.assertEqual(document_facts(process_remove_pages(doc, [0]))["bookmarks"], ["Chapter 2", "Chapter 3"])
+        self.assertEqual(document_facts(process_split(doc, [1]))["bookmarks"], ["Chapter 2"])
+        with zipfile.ZipFile(io.BytesIO(process_split_ranges(doc, [[0], [1, 2]]))) as z:
+            self.assertEqual(document_facts(z.read("split_part_2.pdf"))["bookmarks"], ["Chapter 2", "Chapter 3"])
+
+    def test_reordering_keeps_every_bookmark_pointing_at_its_page(self):
+        result = process_reorder(make_document(), [2, 0, 1])
+        reader = read_pdf(result)
+        self.assertEqual([p.extract_text().strip() for p in reader.pages],
+                         ["Body of page 3", "Body of page 1", "Body of page 2"])
+        where = {item.title: reader.get_destination_page_number(item) for item in reader.outline}
+        self.assertEqual(where, {"Chapter 3": 0, "Chapter 1": 1, "Chapter 2": 2})
+
+    def test_a_page_asked_for_twice_still_appears_twice(self):
+        self.assertEqual(len(read_pdf(process_split(make_document(), [0, 0, 1])).pages), 3)
+
+
+# ── Stamps, notes and signatures on rotated, cropped and offset pages ─────
+
+def make_framed_page(rotate=0, mediabox=(0, 0, 612, 792), cropbox=None):
+    """One page with a rotation, a media box and optionally a crop box."""
+    from pypdf.generic import ArrayObject, FloatObject, NameObject, NumberObject
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=612, height=792)
+    page[NameObject("/MediaBox")] = ArrayObject(FloatObject(v) for v in mediabox)
+    if cropbox:
+        page[NameObject("/CropBox")] = ArrayObject(FloatObject(v) for v in cropbox)
+    if rotate:
+        page[NameObject("/Rotate")] = NumberObject(rotate)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def stamped_text(data, needle):
+    """Where `needle` starts and which way it runs, in the page's own
+    coordinates: ((x, y), (dx, dy))."""
+    found = []
+
+    def visit(text, cm, tm, _font, _size):
+        if needle in text and not found:
+            origin = (tm[4] * cm[0] + tm[5] * cm[2] + cm[4], tm[4] * cm[1] + tm[5] * cm[3] + cm[5])
+            along = (tm[0] * cm[0] + tm[1] * cm[2], tm[0] * cm[1] + tm[1] * cm[3])
+            scale = (along[0] ** 2 + along[1] ** 2) ** 0.5 or 1.0
+            found.append((origin, (round(along[0] / scale, 3), round(along[1] / scale, 3))))
+    read_pdf(data).pages[0].extract_text(visitor_text=visit)
+    assert found, f"{needle!r} is not on the page"
+    return found[0]
+
+
+def stamped_image_box(data):
+    """The box the last image drawn on the page covers, in the page's own
+    coordinates: (x0, y0, x1, y1)."""
+    boxes = []
+
+    def before(op, _args, cm, _tm):
+        if op == b"Do":
+            corners = [(cm[4], cm[5]), (cm[0] + cm[4], cm[1] + cm[5]),
+                       (cm[2] + cm[4], cm[3] + cm[5]), (cm[0] + cm[2] + cm[4], cm[1] + cm[3] + cm[5])]
+            xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+            boxes.append((min(xs), min(ys), max(xs), max(ys)))
+    read_pdf(data).pages[0].extract_text(visitor_operand_before=before)
+    assert boxes, "no image was drawn on the page"
+    return boxes[-1]
+
+
+# Each case: the page, its size as a viewer shows it, and how to turn a point
+# in the page's own coordinates into one measured from the bottom-left corner
+# of the page as shown. Written out by hand per case, and checked against a
+# real renderer, so it does not share a mistake with the code under test.
+FRAMES = {
+    "plain":            (dict(), (612, 792), lambda x, y: (x, y), lambda dx, dy: (dx, dy)),
+    "rotated 90":       (dict(rotate=90), (792, 612), lambda x, y: (y, 612 - x), lambda dx, dy: (dy, -dx)),
+    "rotated 180":      (dict(rotate=180), (612, 792), lambda x, y: (612 - x, 792 - y), lambda dx, dy: (-dx, -dy)),
+    "rotated 270":      (dict(rotate=270), (792, 612), lambda x, y: (792 - y, x), lambda dx, dy: (-dy, dx)),
+    "media box offset": (dict(mediabox=(100, 200, 712, 992)), (612, 792), lambda x, y: (x - 100, y - 200), lambda dx, dy: (dx, dy)),
+    "cropped":          (dict(cropbox=(50, 100, 400, 500)), (350, 400), lambda x, y: (x - 50, y - 100), lambda dx, dy: (dx, dy)),
+    "cropped, rotated": (dict(cropbox=(50, 100, 400, 500), rotate=90), (400, 350), lambda x, y: (y - 100, 400 - x), lambda dx, dy: (dy, -dx)),
+}
+
+
+class TestPlacementOnThePageAsDisplayed(unittest.TestCase):
+    """About one real document in ten has a rotated page (a landscape table,
+    a scan), and others are cropped or don't start at 0,0. The browser
+    measures where the visitor clicked on the page as displayed; the engine
+    used to draw at those numbers in the page's own coordinates, which put
+    page numbers halfway up the side and signatures off the edge."""
+
+    def assert_near(self, got, want, tolerance=1.0, msg=None):
+        for g, w in zip(got, want):
+            self.assertAlmostEqual(g, w, delta=tolerance, msg=f"{msg}: got {got}, want {want}")
+
+    def test_page_number_sits_at_the_bottom_centre_of_what_is_shown(self):
+        for name, (shape, (width, _height), shown, turned) in FRAMES.items():
+            with self.subTest(page=name):
+                result = process_add_page_numbers(make_framed_page(**shape), "bottom-center", 7)
+                origin, along = stamped_text(result, "7")
+                self.assert_near(shown(*origin), (width / 2, 28), tolerance=6, msg=name)
+                self.assertEqual(turned(*along), (1.0, 0.0), f"{name}: the number must read upright")
+
+    def test_page_number_in_a_corner(self):
+        for name, (shape, (width, height), shown, _turned) in FRAMES.items():
+            with self.subTest(page=name):
+                result = process_add_page_numbers(make_framed_page(**shape), "top-left", 7)
+                self.assert_near(shown(*stamped_text(result, "7")[0]), (28, height - 28), msg=name)
+
+    def test_note_lands_where_the_visitor_clicked(self):
+        for name, (shape, (_width, height), shown, turned) in FRAMES.items():
+            with self.subTest(page=name):
+                note = {"page": 0, "type": "text", "x": 40, "y": height - 60, "text": "NOTE", "size": 18}
+                for run in (lambda: process_edit(make_framed_page(**shape), [note]),
+                            lambda: process_fill_and_sign(make_framed_page(**shape), {}, [note], [])):
+                    origin, along = stamped_text(run(), "NOTE")
+                    self.assert_near(shown(*origin), (40, height - 60), msg=name)
+                    self.assertEqual(turned(*along), (1.0, 0.0), f"{name}: the note must read upright")
+
+    def test_signature_lands_where_the_visitor_dropped_it(self):
+        for name, (shape, (width, _height), shown, _turned) in FRAMES.items():
+            with self.subTest(page=name):
+                sig = {"page": 0, "x": width - 200, "y": 40, "width": 160, "height": 50,
+                       "image": make_signature_png_base64()}
+                for run in (lambda: process_sign(make_framed_page(**shape), [sig]),
+                            lambda: process_fill_and_sign(make_framed_page(**shape), {}, [], [sig])):
+                    x0, y0, x1, y1 = stamped_image_box(run())
+                    corners = [shown(x, y) for x in (x0, x1) for y in (y0, y1)]
+                    got = (min(c[0] for c in corners), min(c[1] for c in corners),
+                           max(c[0] for c in corners), max(c[1] for c in corners))
+                    self.assert_near(got, (width - 200, 40, width - 40, 90), msg=name)
+
+    def test_watermark_is_centred_and_rises_left_to_right(self):
+        for name, (shape, (width, height), shown, turned) in FRAMES.items():
+            with self.subTest(page=name):
+                origin, along = stamped_text(process_watermark(make_framed_page(**shape), "DRAFT", 0.3), "DRAFT")
+                du, dv = turned(*along)
+                self.assertAlmostEqual(du, 0.707, delta=0.01, msg=name)
+                self.assertAlmostEqual(dv, 0.707, delta=0.01, msg=name)
+                u, v = shown(*origin)
+                self.assertLess(u, width / 2, f"{name}: starts left of centre")
+                self.assertLess(v, height / 2, f"{name}: starts below centre")
+                # The start and the centre lie on one 45-degree line.
+                self.assertAlmostEqual((width / 2 - u) - (height / 2 - v), 0, delta=12, msg=name)
+
+    def test_footer_credit_sits_at_the_bottom_of_what_is_shown(self):
+        for name, (shape, (width, _height), shown, turned) in FRAMES.items():
+            with self.subTest(page=name):
+                origin, along = stamped_text(process_add_footer(make_framed_page(**shape)), "NilPDF")
+                u, v = shown(*origin)
+                self.assertAlmostEqual(v, 10, delta=1, msg=name)
+                self.assertLess(u, width / 2, name)
+                self.assertGreater(u, 0, name)
+                self.assertEqual(turned(*along), (1.0, 0.0), name)
+
+    def test_redacted_page_keeps_the_shape_it_was_shown_in(self):
+        """The image is the page as the browser drew it. Giving the new page
+        the media box's shape squashed landscape pages into portrait."""
+        for name, (shape, size, _shown, _turned) in FRAMES.items():
+            with self.subTest(page=name):
+                image = make_flat_page_png_base64(int(size[0]), int(size[1]))
+                page = read_pdf(process_redact(make_framed_page(**shape), {0: image})).pages[0]
+                self.assertEqual((float(page.mediabox.width), float(page.mediabox.height)), size)
+                self.assertEqual(page.rotation, 0)
+
+    def test_rotation_inherited_from_the_page_tree_counts(self):
+        """Many producers set /Rotate once on the parent, not on each page."""
+        from pypdf.generic import NameObject, NumberObject
+        reader = read_pdf(make_framed_page())
+        writer = PdfWriter(clone_from=reader)
+        writer._root_object["/Pages"].get_object()[NameObject("/Rotate")] = NumberObject(90)
+        self.assertNotIn("/Rotate", writer.pages[0], "fixture: rotation must come from the parent")
+        out = io.BytesIO()
+        writer.write(out)
+        result = process_add_page_numbers(out.getvalue(), "bottom-center", 7)
+        _shape, (width, _h), shown, _t = FRAMES["rotated 90"]
+        self.assert_near(shown(*stamped_text(result, "7")[0]), (width / 2, 28), tolerance=6)
+
+
+# ── Remove Metadata, everywhere metadata is kept ─────────────────────────
+
+def make_commented_document():
+    """A document as a reviewer leaves it: a comment carrying their name, XMP
+    metadata on a page as well as on the document, the editing program's
+    private data, a custom property and the file identifier it was first
+    saved with."""
+    from pypdf.generic import (ArrayObject, DecodedStreamObject, DictionaryObject, FloatObject, NameObject,
+                               TextStringObject)
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_document())))
+    page = writer.pages[0]
+
+    def xmp(who, compressed=False):
+        stream = DecodedStreamObject()
+        stream.set_data(f'<?xpacket begin=""?><x:xmpmeta><dc:creator>{who}</dc:creator></x:xmpmeta>'.encode())
+        stream[NameObject("/Type")] = NameObject("/Metadata")
+        stream[NameObject("/Subtype")] = NameObject("/XML")
+        return writer._add_object(stream.flate_encode() if compressed else stream)
+
+    writer._root_object[NameObject("/Metadata")] = xmp("Jane Roe")
+    page[NameObject("/Metadata")] = xmp("Scanner Operator Sam", compressed=True)
+    page[NameObject("/PieceInfo")] = DictionaryObject({NameObject("/Illustrator"): DictionaryObject(
+        {NameObject("/Private"): TextStringObject("C:\\Users\\jroe\\draft.ai")})})
+    page[NameObject("/LastModified")] = TextStringObject("D:20240102030405Z")
+    comment = DictionaryObject({
+        NameObject("/Type"): NameObject("/Annot"), NameObject("/Subtype"): NameObject("/Text"),
+        NameObject("/Rect"): ArrayObject(FloatObject(v) for v in (100, 700, 120, 720)),
+        NameObject("/Contents"): TextStringObject("Check this figure"),
+        NameObject("/T"): TextStringObject("Richard Reviewer"),
+        NameObject("/M"): TextStringObject("D:20240102030405Z"),
+        NameObject("/CreationDate"): TextStringObject("D:20240102030405Z"),
+    })
+    annots = page.get("/Annots") or ArrayObject()
+    annots.append(writer._add_object(comment))
+    page[NameObject("/Annots")] = annots
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+class TestAnonymizeEverywhere(unittest.TestCase):
+    """The page says this "erases all hidden identity data". It cleared the
+    document's properties and left, in real files, the names of the people
+    who wrote comments, XMP metadata on pages and images, and the editing
+    program's private data."""
+
+    LEAKS = (b"Richard Reviewer", b"Scanner Operator Sam", b"Jane Roe", b"jroe", b"RoeCo Holdings",
+             b"20240102030405")
+
+    def setUp(self):
+        self.original = make_commented_document()
+        self.result = process_anonymize(self.original)
+
+    def uncompressed(self, data):
+        """Every byte of the file, plus every stream in it inflated whether or
+        not anything still says it is compressed, so a name can't hide in a
+        stream that was unlinked but left behind."""
+        import re
+        import zlib
+        out = [data]
+        for body in re.findall(rb"stream\r?\n(.*?)\r?\n?endstream", data, re.S):
+            try:
+                out.append(zlib.decompress(body))
+            except zlib.error:
+                pass
+        return b"\n".join(out)
+
+    def test_fixture_carries_every_leak(self):
+        everything = self.uncompressed(self.original)
+        for leak in self.LEAKS:
+            self.assertIn(leak, everything)
+
+    def test_nothing_identifying_is_left_anywhere_in_the_file(self):
+        everything = self.uncompressed(self.result)
+        for leak in self.LEAKS:
+            with self.subTest(leak=leak):
+                self.assertNotIn(leak, everything)
+
+    def test_the_file_identifier_is_not_carried_over(self):
+        """It is the same in every copy saved from one original, which ties
+        an anonymised copy back to it."""
+        before = read_pdf(self.original).trailer["/ID"]
+        self.assertEqual(read_pdf(process_rotate(self.original, 90, [])).trailer["/ID"][0], before[0],
+                         "fixture: an ordinary tool carries the identifier over")
+        after = read_pdf(self.result).trailer.get("/ID")
+        self.assertTrue(after is None or after[0] != before[0])
+
+    def test_the_comment_itself_and_the_form_field_name_stay(self):
+        reader = read_pdf(self.result)
+        comments = [a.get_object() for a in reader.pages[0]["/Annots"] if a.get_object().get("/Subtype") == "/Text"]
+        self.assertEqual([c["/Contents"] for c in comments], ["Check this figure"])
+        self.assertEqual(sorted(reader.get_fields()), ["name_field"], "a field's /T is its name, not an author")
+
+    def test_bookmarks_and_page_labels_are_not_metadata(self):
+        facts = document_facts(self.result)
+        self.assertEqual(facts["bookmarks"], ["Chapter 1", "Chapter 2", "Chapter 3"])
+        self.assertEqual(facts["labels"], ["i", "ii", "iii"])
+
+    def test_the_report_names_what_was_removed(self):
+        import json
+        import core.pdf_engine as engine
+        seen = []
+        real = engine._post_progress
+        engine._post_progress = lambda _id, _pct, msg: seen.append(msg)
+        try:
+            process_anonymize(self.original)
+        finally:
+            engine._post_progress = real
+        stats = json.loads(next(m for m in seen if m.startswith("__STATS__:"))[len("__STATS__:"):])
+        for label in ("Title", "Author", "Custom document properties", "Embedded XMP metadata",
+                      "Comment author names", "Editing-program data", "Edit timestamps"):
+            self.assertIn(label, stats["removedFields"])
+        self.assertEqual(stats["removedCount"], len(stats["removedFields"]))
+
+
+# ── Pages that can't be read, and files only a strict reader rejects ──────
+
+def make_pdf_with_unreadable_page(draw=None):
+    """make_line_pdf(), with its second page's content stored in an encoding
+    no reader here supports, so that page cannot be read at all."""
+    from pypdf.generic import NameObject, StreamObject
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_line_pdf(draw=draw))))
+    stream = StreamObject()
+    stream._data = b"not something anyone can decode"
+    stream[NameObject("/Filter")] = NameObject("/NoSuchFilter")
+    writer.pages[1][NameObject("/Contents")] = writer._add_object(stream)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+class TestUnreadablePages(unittest.TestCase):
+    def two_pages(self, heavy_instructions=400):
+        """Light pages, then a last page holding many drawing instructions."""
+        from pypdf.generic import DecodedStreamObject, NameObject
+        writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_line_pdf())))
+        heavy = writer.add_blank_page(width=400, height=300)
+        stream = DecodedStreamObject()
+        stream.set_data(b"0 0 m 1 1 l S\n" * heavy_instructions + b"BT /F1 12 Tf 40 200 Td (Heavy page) Tj ET")
+        heavy[NameObject("/Contents")] = writer._add_object(stream)
+        heavy[NameObject("/Resources")] = writer.pages[0]["/Resources"]
+        out = io.BytesIO()
+        writer.write(out)
+        return out.getvalue()
+
+    def with_budget(self, budget):
+        import core.pdf_engine as engine
+        real = engine._PARSING_BUDGET
+        engine._PARSING_BUDGET = budget
+        self.addCleanup(setattr, engine, "_PARSING_BUDGET", real)
+
+    def test_checker_says_which_pages_it_could_not_read(self):
+        """It used to skip them silently, so a page nobody had looked at
+        counted towards "no hidden text found"."""
+        self.with_budget(300)
+        data = self.two_pages()
+        last = len(read_pdf(data).pages)
+        report = check(data)
+        self.assertEqual(report["unchecked_pages"], [last])
+        self.assertEqual(report["pages"], last)
+
+    def test_a_page_in_an_unsupported_encoding_is_unchecked_not_clean(self):
+        report = check(make_pdf_with_unreadable_page())
+        self.assertEqual(report["unchecked_pages"], [2])
+        self.assertFalse(report["hidden_text_found"])
+
+    def test_findings_on_other_pages_are_still_reported(self):
+        report = check(make_pdf_with_unreadable_page(draw=box(0, 0, 0)))
+        self.assertTrue(report["hidden_text_found"])
+        self.assertEqual(report["unchecked_pages"], [2])
+
+    def test_checker_reports_no_unchecked_pages_when_it_read_them_all(self):
+        self.assertEqual(check(self.two_pages())["unchecked_pages"], [])
+
+    def test_extract_text_keeps_the_pages_it_could_read(self):
+        """One unreadable page used to lose the whole document."""
+        self.with_budget(300)
+        text = process_extract_text(self.two_pages()).decode()
+        self.assertIn("SSN", text)
+        last = len(read_pdf(self.two_pages()).pages)
+        self.assertIn(f"--- Page {last} ---\n(This page could not be read.)", text)
+
+    def test_extract_text_fails_when_no_page_could_be_read(self):
+        self.with_budget(3)
+        with self.assertRaises(ValueError):
+            process_extract_text(make_drawn_pdf("BT /F1 12 Tf 40 200 Td (Only page) Tj ET"))
+
+    def test_a_page_past_pypdfs_default_limit_is_still_read(self):
+        """A real government PDF has a map page with over two million drawing
+        instructions, pypdf's default limit. This page has 2.4 million."""
+        data = self.two_pages(heavy_instructions=400_000)
+        self.assertEqual(check(data)["unchecked_pages"], [])
+        self.assertIn("Heavy page", process_extract_text(data).decode())
+
+    def test_the_limit_is_restored_after_each_call(self):
+        from pypdf import get_configuration
+        before = get_configuration().stream_parsing_work_maximum_count
+        process_extract_text(make_line_pdf())
+        self.assertEqual(get_configuration().stream_parsing_work_maximum_count, before)
+
+    def test_every_tool_runs_with_the_raised_limit(self):
+        import core.pdf_engine as engine
+        from pypdf import get_configuration
+        seen = {}
+        probe = engine._with_reading_limits(lambda: get_configuration().stream_parsing_work_maximum_count)
+        self.assertEqual(probe(), engine._PARSING_BUDGET)
+        for name in dir(engine):
+            if name.startswith("process_"):
+                seen[name] = hasattr(getattr(engine, name), "__wrapped__")
+        self.assertGreater(len(seen), 20)
+        self.assertEqual([n for n, wrapped in seen.items() if not wrapped], [])
+
+
+class TestLenientOpening(unittest.TestCase):
+    def test_a_bookmark_with_a_malformed_destination_does_not_stop_a_merge(self):
+        """From a real government PDF: one bookmark's destination has a number
+        where its type should be. Viewers shrug; a strict reader raised while
+        the bookmarks were being copied, so Merge and Fill & Sign failed."""
+        from pypdf.generic import ArrayObject, FloatObject, NameObject, NullObject, NumberObject
+        writer = PdfWriter(clone_from=PdfReader(io.BytesIO(make_document())))
+        first = writer._root_object["/Outlines"]["/First"].get_object()
+        del first["/A"]
+        first[NameObject("/Dest")] = ArrayObject([NullObject(), FloatObject(0.0), FloatObject(0.0), NumberObject(1)])
+        out = io.BytesIO()
+        writer.write(out)
+        broken = out.getvalue()
+        with self.assertRaises(Exception, msg="fixture: a strict reader must reject this"):
+            strict = PdfWriter()
+            strict.append(PdfReader(io.BytesIO(broken), strict=True))
+        self.assertEqual(len(read_pdf(process_merge([broken, broken])).pages), 6)
+        note = {"page": 0, "type": "text", "x": 60, "y": 100, "text": "note", "size": 12}
+        self.assertEqual(len(read_pdf(process_fill_and_sign(broken, {}, [note], [])).pages), 3)
+
+
+# ── Form values, as a browser reports them ───────────────────────────────
+
+def make_full_form_pdf(rotate=0):
+    """One page with every kind of field: a text box, a ticked and an empty
+    tick box, a radio group with its first option chosen, a drop-down set to
+    "B", a list box that takes several choices, and a button to press."""
+    from pypdf.generic import NameObject, NumberObject
+    from reportlab.pdfgen import canvas as rl_canvas
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=(612, 792))
+    form = c.acroForm
+    form.textfield(name="name", x=100, y=700, width=200, height=20, value="")
+    form.checkbox(name="cb_ticked", x=100, y=650, checked=True, buttonStyle="check")
+    form.checkbox(name="cb_empty", x=100, y=620, checked=False, buttonStyle="check")
+    form.radio(name="grp", value="optA", x=100, y=580, selected=True)
+    form.radio(name="grp", value="optB", x=140, y=580, selected=False)
+    form.choice(name="dd", value="B", options=["A", "B", "C"], x=100, y=540, width=100, height=20)
+    form.listbox(name="lb", value=["B"], options=["A", "B", "C"], x=100, y=440, width=100, height=60,
+                 fieldFlags="multiSelect")
+    c.showPage()
+    c.save()
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(buf.getvalue())))
+    if rotate:
+        writer.pages[0][NameObject("/Rotate")] = NumberObject(rotate)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def form_state(data):
+    """Each field's value as the file stores it. Tick boxes and radio buttons
+    are given as the state every one of their widgets shows."""
+    state = {}
+    for ref in read_pdf(data).pages[0]["/Annots"]:
+        widget = ref.get_object()
+        parent = widget["/Parent"].get_object() if "/Parent" in widget else {}
+        name = str(widget.get("/T") or parent.get("/T"))
+        if widget.get("/FT", parent.get("/FT")) == "/Btn":
+            state.setdefault(name, []).append(str(widget.get("/AS")))
+        else:
+            value = widget.get("/V", parent.get("/V"))
+            if int(widget.get("/Ff", parent.get("/Ff", 0))) & (1 << 21):      # takes several choices
+                value = value if isinstance(value, list) else [value]
+                state[name] = [str(v) for v in value]
+            else:
+                state[name] = str(value)
+    return state
+
+
+UNTOUCHED_FORM = {"name": "", "cb_ticked": ["/Yes"], "cb_empty": ["/Off"], "grp": ["/optA", "/Off"],
+                  "dd": "B", "lb": ["B"]}
+
+
+class TestFormValuesFromABrowser(unittest.TestCase):
+    """The page shows a form with pdf.js and sends back what pdf.js told it:
+    "Yes" for a ticked box where the PDF says "/Yes", and a list for a
+    drop-down. Filling in only a name used to untick every box, clear every
+    radio group, and fail outright on any form with a drop-down."""
+
+    AS_PDFJS_REPORTS_IT = {"name": "", "cb_ticked": "Yes", "cb_empty": "Off", "grp": "optA", "dd": ["B"], "lb": ["B"]}
+
+    def filled(self, values, flatten=False):
+        return form_state(process_fill_form(make_full_form_pdf(), values, flatten))
+
+    def test_fixture(self):
+        self.assertEqual(form_state(make_full_form_pdf()), UNTOUCHED_FORM)
+
+    def test_typing_a_name_changes_nothing_else(self):
+        self.assertEqual(self.filled({**self.AS_PDFJS_REPORTS_IT, "name": "Ada"}), {**UNTOUCHED_FORM, "name": "Ada"})
+
+    def test_ticking_and_unticking(self):
+        got = self.filled({**self.AS_PDFJS_REPORTS_IT, "cb_ticked": "Off", "cb_empty": "Yes"})
+        self.assertEqual((got["cb_ticked"], got["cb_empty"]), (["/Off"], ["/Yes"]))
+
+    def test_choosing_the_other_radio_button(self):
+        self.assertEqual(self.filled({**self.AS_PDFJS_REPORTS_IT, "grp": "optB"})["grp"], ["/Off", "/optB"])
+
+    def test_names_with_their_slash_still_work(self):
+        got = self.filled({"cb_empty": "/Yes", "cb_ticked": "/Off", "grp": "/optB"})
+        self.assertEqual((got["cb_ticked"], got["cb_empty"], got["grp"]), (["/Off"], ["/Yes"], ["/Off", "/optB"]))
+
+    def test_true_and_false_tick_and_untick(self):
+        got = self.filled({"cb_empty": True, "cb_ticked": False})
+        self.assertEqual((got["cb_ticked"], got["cb_empty"]), (["/Off"], ["/Yes"]))
+
+    def test_a_drop_down_takes_a_string_or_a_one_item_list(self):
+        self.assertEqual(self.filled({"dd": "C"})["dd"], "C")
+        self.assertEqual(self.filled({"dd": ["C"]})["dd"], "C")
+        self.assertEqual(self.filled({"dd": []})["dd"], "")
+
+    def test_a_list_box_keeps_every_choice(self):
+        self.assertEqual(self.filled({"lb": ["A", "C"]})["lb"], ["A", "C"])
+
+    def test_a_field_the_form_does_not_have_is_ignored(self):
+        self.assertEqual(self.filled({"no_such_field": "x"}), UNTOUCHED_FORM)
+
+    def test_flattening_a_form_with_every_kind_of_field_works(self):
+        result = process_fill_form(make_full_form_pdf(), {**self.AS_PDFJS_REPORTS_IT, "name": "Ada"}, True)
+        reader = read_pdf(result)
+        self.assertIsNone(reader.get_fields())
+        self.assertIn("Ada", reader.pages[0].extract_text())
+
+    def test_fill_and_sign_takes_the_same_values(self):
+        result = process_fill_and_sign(make_full_form_pdf(), {**self.AS_PDFJS_REPORTS_IT, "name": "Ada"}, [], [])
+        self.assertEqual(form_state(result), {**UNTOUCHED_FORM, "name": "Ada"})
+
+    def test_a_button_to_press_is_left_alone(self):
+        from pypdf.generic import NameObject, NumberObject
+        writer = PdfWriter(clone_from=read_pdf(make_full_form_pdf()))
+        for ref in writer.pages[0]["/Annots"]:
+            widget = ref.get_object()
+            if widget.get("/T") == "cb_empty":
+                widget[NameObject("/Ff")] = NumberObject(1 << 16)        # now a push button
+        out = io.BytesIO()
+        writer.write(out)
+        got = form_state(process_fill_form(out.getvalue(), {"cb_empty": "/Yes", "name": "Ada"}))
+        self.assertEqual((got["cb_empty"], got["name"]), (["/Off"], "Ada"))
+
+
+class TestCompressOnRestrictedFiles(unittest.TestCase):
+    def owner_locked(self):
+        """Encrypted only to restrict printing and copying: it opens without
+        a password, as about one government PDF in twenty does."""
+        writer = PdfWriter(clone_from=read_pdf(make_pdf(1)))
+        writer.encrypt(user_password="", owner_password="owner")
+        out = io.BytesIO()
+        writer.write(out)
+        return out.getvalue()
+
+    def test_only_a_file_that_needs_a_password_must_be_rewritten(self):
+        """Five of the 266 real PDFs measured came back larger because being
+        encrypted at all was taken to mean "needs a password"."""
+        import core.pdf_engine as engine
+        original = self.owner_locked()
+        self.assertTrue(read_pdf(original).is_encrypted)
+        self.assertFalse(engine._needs_password(original))
+        self.assertTrue(engine._needs_password(make_encrypted_pdf(password="x")))
+        self.assertFalse(engine._needs_password(make_pdf(1)))
+        self.assertLessEqual(len(process_compress(original)), len(original))
+
+    def test_identical_objects_are_stored_once(self):
+        """The same logo on every page, embedded once per page."""
+        from PIL import Image
+        from reportlab.lib.utils import ImageReader
+        from reportlab.pdfgen import canvas as rl_canvas
+        import random
+        rnd = random.Random(7)
+        noise = Image.frombytes("RGB", (120, 120), bytes(rnd.randrange(256) for _ in range(120 * 120 * 3)))
+        buf = io.BytesIO()
+        c = rl_canvas.Canvas(buf)
+        jpeg = io.BytesIO()
+        noise.save(jpeg, "JPEG", quality=90)
+        one_page = None
+        writer = PdfWriter()
+        for _ in range(6):                      # six separate copies of one image
+            page_buf = io.BytesIO()
+            c = rl_canvas.Canvas(page_buf)
+            c.drawImage(ImageReader(io.BytesIO(jpeg.getvalue())), 72, 500, 120, 120)
+            c.showPage()
+            c.save()
+            one_page = page_buf.getvalue()
+            writer.append(PdfReader(io.BytesIO(one_page)))
+        out = io.BytesIO()
+        writer.write(out)
+        original = out.getvalue()
+        result = process_compress(original)
+        self.assertLess(len(result), len(original) * 0.5, "five of the six copies should be gone")
+        self.assertEqual(len(read_pdf(result).pages), 6)
+        self.assertEqual(sum(len(p.images) for p in read_pdf(result).pages), 6)
+
