@@ -459,14 +459,19 @@ button {
 .redact-canvas-wrap canvas {
     display: block;
 }
+/* Fitted to a touch or narrow screen: the page itself scrolls, not this box. */
+.redact-canvas-wrap.is-fitted { max-height: none; overflow: visible; }
 
 .redact-overlay {
     position: absolute;
     top: 0;
     left: 0;
     cursor: crosshair;
-    touch-action: none;
+    /* A finger may scroll or zoom from here... */
+    touch-action: manipulation;
 }
+/* ...except while it draws redaction boxes. Two fingers still zoom. */
+.redact-overlay.is-drawing { touch-action: pinch-zoom; }
 /* A page is being drawn: nothing may be placed on it until the right one shows. */
 .redact-overlay.is-rendering { pointer-events: none; }
 

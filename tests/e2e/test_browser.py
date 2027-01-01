@@ -21,6 +21,7 @@ import io
 import json
 import os
 import re
+import struct
 import time
 import zipfile
 
@@ -793,3 +794,319 @@ def test_an_uploaded_signature_in_any_format_the_browser_shows_is_signed(page, s
                                    return r.width / r.height; }""")
     assert box == pytest.approx(3.0, rel=0.08)
 
+
+
+# ── Starting the engine, and pressing buttons twice ────────────────────────
+
+def watermark_ready(page, name, data):
+    page.evaluate("() => openTool('watermark')")
+    page.set_input_files("#watermark-upload", pdf_file(name, data))
+    page.fill("#watermark-text", "DRAFT")
+
+
+def test_a_failed_engine_start_can_be_retried_without_reloading(browser, site_url):
+    """Every later click said "Engine already starting, please wait" until the
+    page was reloaded."""
+    # Without a service worker, so the request can be made to fail.
+    context = browser.new_context(accept_downloads=True, service_workers="block")
+    try:
+        page = context.new_page()
+        engine = re.compile(r"/core/pdf_engine\.py")
+        context.route(engine, lambda route: route.abort())
+        page.goto(site_url + "/index.html", wait_until="load")
+        watermark_ready(page, "a.pdf", make_pdf(2))
+        page.click("#watermark-btn")
+        page.wait_for_function(
+            "() => /could not start/.test(document.getElementById('watermark-status').textContent)",
+            timeout=BOOT_TIMEOUT_MS)
+        assert page.is_enabled("#watermark-btn")
+
+        context.unroute(engine)
+        assert pages(download_after(page, "#watermark-btn")) == 2
+    finally:
+        context.close()
+
+
+def test_an_engine_that_dies_mid_job_is_replaced(page, site_url):
+    """The tool spun forever, and every other tool's button was useless."""
+    open_tool(page, site_url, "watermark")
+    watermark_ready(page, "a.pdf", make_pdf(2))
+    # The result never arrives; then the worker reports that it has failed.
+    page.evaluate("""() => { const deliver = worker.onmessage;
+        worker.onmessage = e => { if (e.data.type !== 'SUCCESS') deliver(e); }; }""")
+    page.click("#watermark-btn")
+    page.wait_for_timeout(2000)
+    assert page.is_disabled("#watermark-btn")
+    page.evaluate("() => worker.onerror()")
+    assert "stopped unexpectedly" in page.inner_text("#watermark-status")
+    assert page.is_enabled("#watermark-btn")
+    assert pages(download_after(page, "#watermark-btn")) == 2
+
+
+def test_two_tools_started_while_the_engine_loads_both_finish(page, site_url):
+    """The second click was answered with "please wait" and then dropped."""
+    page.goto(site_url + "/index.html", wait_until="load")
+    saved = []
+    page.on("download", lambda download: saved.append(download))
+    watermark_ready(page, "first.pdf", make_pdf(2))
+    page.click("#watermark-btn")
+    page.evaluate("() => openTool('pagenums')")
+    page.set_input_files("#pagenums-upload", pdf_file("second.pdf", make_pdf(2)))
+    page.click("#pagenums-btn")
+    assert page.evaluate("() => isReady") is False, "the engine was meant to be still starting"
+
+    deadline = time.monotonic() + BOOT_TIMEOUT_MS / 1000
+    while len(saved) < 2 and time.monotonic() < deadline:
+        page.wait_for_timeout(500)
+    assert sorted(d.suggested_filename.split("_")[0] for d in saved) == ["first", "second"]
+
+
+def test_a_tool_runs_once_at_a_time(page, site_url):
+    """Pressed again mid-run, the first file downloaded under the second one's
+    name and the second under a made-up one."""
+    open_tool(page, site_url, "watermark")
+    watermark_ready(page, "first.pdf", make_pdf(2))
+    # Hold the result back, so the second press lands while the first runs.
+    page.evaluate("""() => { const deliver = worker.onmessage;
+        worker.onmessage = e => e.data.type === 'SUCCESS' ? setTimeout(() => deliver(e), 3000) : deliver(e); }""")
+    saved = []
+    page.on("download", lambda download: saved.append(download))
+    # In one go: press, choose another file before the first is even read, and
+    # press again.
+    assert page.evaluate("""(other) => {
+        const button = document.getElementById('watermark-btn');
+        button.click();
+        const chosen = new DataTransfer();
+        chosen.items.add(new File([Uint8Array.from(atob(other), c => c.charCodeAt(0))], 'second.pdf',
+                                  { type: 'application/pdf' }));
+        document.getElementById('watermark-upload').files = chosen.files;
+        button.click();
+        return button.disabled;
+    }""", b64(make_pdf(3)))
+    page.wait_for_timeout(9000)
+    assert [d.suggested_filename for d in saved] == ["first_watermarked.pdf"]
+    assert page.is_enabled("#watermark-btn")
+
+
+def test_a_bulk_run_names_the_files_it_could_not_process(page, site_url):
+    """The page said "Done!"; the failure was a note inside the zip."""
+    open_tool(page, site_url, "compress")
+    page.set_input_files("#compress-upload", [pdf_file("good.pdf", make_pdf(1)), pdf_file("bad.pdf", b"not a pdf")])
+    download_after(page, "#compress-btn")
+    page.wait_for_function("() => /bad\\.pdf/.test(document.getElementById('compress-status').textContent)",
+                           timeout=30_000)
+    assert "text-red" in page.get_attribute("#compress-status", "class")
+
+
+# ── Pictures and text the browser has to draw ──────────────────────────────
+
+# Draws a page of the given PDF with the site's copy of pdf.js.
+RENDER_JS = """async ({ data, number }) => {
+    const pdf = await pdfjsLib.getDocument({ data: Uint8Array.from(atob(data), c => c.charCodeAt(0)) }).promise;
+    const page = await pdf.getPage(number);
+    const viewport = page.getViewport({ scale: 1 });
+    const canvas = document.createElement('canvas');
+    canvas.width = viewport.width; canvas.height = viewport.height;
+    const ctx = canvas.getContext('2d');
+    await page.render({ canvasContext: ctx, viewport }).promise;
+    const at = (x, y) => [...ctx.getImageData(canvas.width * x | 0, canvas.height * y | 0, 1, 1).data].slice(0, 3);
+    return { size: [canvas.width, canvas.height],
+             corners: [at(.25, .25), at(.75, .25), at(.25, .75), at(.75, .75)] };
+}"""
+
+# A wide picture with a different colour in each corner.
+QUADRANTS_JS = """() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 64; canvas.height = 32;
+    const ctx = canvas.getContext('2d');
+    [['#f00', 0, 0], ['#0f0', 32, 0], ['#00f', 0, 16], ['#ff0', 32, 16]].forEach(([colour, x, y]) => {
+        ctx.fillStyle = colour; ctx.fillRect(x, y, 32, 16);
+    });
+    return canvas.toDataURL('image/jpeg', 0.95).split(',')[1];
+}"""
+
+# What the browser itself shows for a photo with an orientation tag.
+AS_SEEN_JS = """async (data) => {
+    const bytes = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }), { imageOrientation: 'from-image' });
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width; canvas.height = bitmap.height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bitmap, 0, 0);
+    const at = (x, y) => [...ctx.getImageData(canvas.width * x | 0, canvas.height * y | 0, 1, 1).data].slice(0, 3);
+    return { size: [canvas.width, canvas.height],
+             corners: [at(.25, .25), at(.75, .25), at(.25, .75), at(.75, .75)] };
+}"""
+
+
+def with_orientation(jpeg, value):
+    """`jpeg` with an EXIF orientation tag, as a phone camera writes it; both
+    byte orders are in use, so take turns."""
+    order = "<" if value % 2 else ">"
+    tiff = struct.pack(order + "2sHIHHHIHHI", b"II" if order == "<" else b"MM", 42, 8, 1, 0x0112, 3, 1, value, 0, 0)
+    return jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(tiff) + 8) + b"Exif\0\0" + tiff + jpeg[2:]
+
+
+def test_images_to_pdf_turns_phone_photos_the_right_way_up(page, site_url):
+    """A portrait photo from a phone came out lying on its side."""
+    open_tool(page, site_url, "topdf")
+    plain = unb64(page.evaluate(QUADRANTS_JS))
+    photos = [with_orientation(plain, value) for value in range(1, 9)]
+    page.set_input_files("#topdf-upload", [{"name": f"{n}.jpg", "mimeType": "image/jpeg", "buffer": photo}
+                                           for n, photo in enumerate(photos, 1)])
+    result = b64(download_after(page, "#topdf-btn"))
+    for number, photo in enumerate(photos, 1):
+        seen = page.evaluate(AS_SEEN_JS, b64(photo))
+        drawn = page.evaluate(RENDER_JS, {"data": result, "number": number})
+        assert drawn["size"] == seen["size"], f"orientation {number}"
+        for got, expected in zip(drawn["corners"], seen["corners"]):
+            assert got == pytest.approx(expected, abs=40), f"orientation {number}: {drawn} != {seen}"
+
+
+def test_images_to_pdf_says_which_picture_it_left_out(page, site_url):
+    """The message was replaced at once by "Done!"."""
+    open_tool(page, site_url, "topdf")
+    good = unb64(page.evaluate(QUADRANTS_JS))
+    page.set_input_files("#topdf-upload", [{"name": "broken.jpg", "mimeType": "image/jpeg", "buffer": b"\xff\xd8nope"},
+                                           {"name": "fine.jpg", "mimeType": "image/jpeg", "buffer": good}])
+    assert pages(download_after(page, "#topdf-btn")) == 1
+    page.wait_for_function("() => /broken\\.jpg/.test(document.getElementById('topdf-status').textContent)",
+                           timeout=30_000)
+
+
+def test_chinese_text_is_drawn_when_the_file_does_not_carry_its_font(page, site_url):
+    """It drew nothing: blank previews, and Redact's output lost the text."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+    from reportlab.pdfgen import canvas as rl_canvas
+    pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=(300, 200))
+    c.setFont("STSong-Light", 28)
+    c.drawString(20, 100, "中文内容测试文件")
+    c.save()
+
+    open_tool(page, site_url, "redact")
+    page.set_input_files("#redact-upload", pdf_file("cn.pdf", buf.getvalue()))
+    page.wait_for_function(workspace_open("redact"), timeout=60_000)
+    page.wait_for_timeout(1000)
+    dark = page.evaluate("""() => { const c = document.getElementById('redact-canvas');
+        const data = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+        let n = 0; for (let i = 0; i < data.length; i += 4) if (data[i] < 128 && data[i + 3]) n++; return n; }""")
+    assert dark > 1000, f"only {dark} dark pixels"
+
+
+# ── Phones ─────────────────────────────────────────────────────────────────
+
+@pytest.fixture
+def phone(browser):
+    context = browser.new_context(viewport={"width": 390, "height": 844}, device_scale_factor=3,
+                                  is_mobile=True, has_touch=True, accept_downloads=True)
+    context.route(re.compile(r"google(tagmanager|-analytics)\.com"), lambda route: route.abort())
+    yield context.new_page()
+    context.close()
+
+
+def letter_page():
+    from reportlab.pdfgen import canvas as rl_canvas
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=(612, 792))
+    c.drawString(72, 720, "Top line")
+    c.drawString(72, 40, "Bottom line")
+    c.save()
+    return buf.getvalue()
+
+
+def open_on_phone(page, site_url, tool):
+    """Open a letter-size page in `tool` and return the overlay's box on screen."""
+    open_tool(page, site_url, tool)
+    page.set_input_files(f"#{tool}-upload", pdf_file("letter.pdf", letter_page()))
+    # The page indicator reads "Page 1 / 1" before anything is loaded, so wait
+    # for the drawing itself.
+    page.wait_for_function(
+        f"() => document.getElementById('{tool}-overlay').offsetHeight > 100"
+        f" && !document.getElementById('{tool}-overlay').classList.contains('is-rendering')", timeout=60_000)
+    # "instant": the site scrolls smoothly, and the box is measured next.
+    page.evaluate(f"() => document.getElementById('{tool}-canvas-wrap')"
+                  ".scrollIntoView({ block: 'center', behavior: 'instant' })")
+    page.wait_for_timeout(500)
+    return page.locator(f"#{tool}-overlay").bounding_box()
+
+
+def scrolled(page):
+    return page.evaluate("() => document.scrollingElement.scrollTop")
+
+
+def drag_finger(page, start, end, steps=10):
+    """A real touch gesture, so the browser decides whether it scrolls."""
+    cdp = page.context.new_cdp_session(page)
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": start[0], "y": start[1]}]})
+    for step in range(1, steps + 1):
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [
+            {"x": start[0] + (end[0] - start[0]) * step / steps, "y": start[1] + (end[1] - start[1]) * step / steps}]})
+        page.wait_for_timeout(16)
+    cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    page.wait_for_timeout(1000)
+
+
+@pytest.mark.parametrize("tool", ["redact", "edit", "sign"])
+def test_the_whole_page_is_on_a_phone_screen(phone, site_url, tool):
+    """It was drawn 918 pixels wide in a box that a finger could not scroll,
+    so most of it could not be reached."""
+    box = open_on_phone(phone, site_url, tool)
+    assert box["x"] >= 0 and box["x"] + box["width"] <= 390, box
+    assert box["height"] <= 844 * 0.75 + 1, box
+    assert box["height"] / box["width"] == pytest.approx(792 / 612, rel=0.02)
+    assert phone.evaluate(f"""() => {{ const w = document.getElementById('{tool}-canvas-wrap');
+        return w.scrollWidth <= w.clientWidth + 1 && w.scrollHeight <= w.clientHeight + 1; }}""")
+    # Drawn at the screen's own resolution, or the text would be unreadable.
+    assert phone.evaluate(f"() => document.getElementById('{tool}-canvas').width") >= box["width"] * 2.5
+
+
+def test_turning_the_phone_fits_the_page_again(phone, site_url):
+    open_on_phone(phone, site_url, "edit")
+    phone.set_viewport_size({"width": 844, "height": 390})
+    phone.wait_for_function("() => document.getElementById('edit-overlay').offsetHeight <= 390 * 0.75 + 1",
+                            timeout=30_000)
+    phone.set_viewport_size({"width": 390, "height": 844})
+    phone.wait_for_function("() => document.getElementById('edit-overlay').offsetHeight > 380", timeout=30_000)
+
+
+def test_a_tap_on_a_phone_puts_text_where_the_finger_was(phone, site_url):
+    box = open_on_phone(phone, site_url, "edit")
+    phone.once("dialog", lambda dialog: dialog.accept("HERE"))
+    phone.touchscreen.tap(box["x"] + box["width"] * 0.5, box["y"] + box["height"] * 0.25)
+    phone.wait_for_selector("#edit-overlay .redact-text-box", timeout=10_000)
+    result = PdfReader(io.BytesIO(download_after(phone, "#edit-btn")))
+    found = []
+
+    def visit(text, cm, tm, *_):
+        if "HERE" in text:
+            found.append((tm[4] * cm[0] + tm[5] * cm[2] + cm[4], tm[4] * cm[1] + tm[5] * cm[3] + cm[5]))
+    result.pages[0].extract_text(visitor_text=visit)
+    assert found[0] == pytest.approx((612 * 0.5, 792 * 0.75 - 14), abs=6)
+
+
+@pytest.mark.parametrize("tool", ["edit", "sign"])
+def test_a_swipe_over_the_page_scrolls(phone, site_url, tool):
+    """It did nothing, and in Edit it asked for text to add."""
+    box = open_on_phone(phone, site_url, tool)
+    asked = []
+    phone.on("dialog", lambda dialog: (asked.append(dialog.message), dialog.dismiss()))
+    before = scrolled(phone)
+    # A point that is on the screen even if the page were wider than it.
+    middle = min(box["x"] + box["width"] / 2, 195)
+    drag_finger(phone, (middle, box["y"] + 100), (middle, box["y"] + 350))   # finger down: page goes up
+    assert scrolled(phone) < before - 50
+    assert not asked
+
+
+def test_a_finger_draws_a_redaction_box_on_a_phone(phone, site_url):
+    box = open_on_phone(phone, site_url, "redact")
+    before = scrolled(phone)
+    start = (box["x"] + box["width"] * 0.2, box["y"] + box["height"] * 0.3)
+    drag_finger(phone, start, (start[0] + 160, start[1] + 80))
+    phone.wait_for_selector("#redact-overlay .redact-box:not(.redact-box-drawing)", timeout=10_000)
+    drawn = phone.locator("#redact-overlay .redact-box").bounding_box()
+    assert drawn["width"] == pytest.approx(160, abs=6) and drawn["height"] == pytest.approx(80, abs=6)
+    assert scrolled(phone) == before

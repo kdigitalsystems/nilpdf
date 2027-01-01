@@ -584,7 +584,7 @@ class TestRepair(unittest.TestCase):
         result = process_repair(enc, password="abc")
         self.assertEqual(len(read_pdf(result).pages), 2)
 
-    def test_reports_recovered_and_skipped_counts(self):
+    def test_reports_page_counts(self):
         import core.pdf_engine as engine
         import json
         captured = []
@@ -597,7 +597,8 @@ class TestRepair(unittest.TestCase):
         stats_msgs = [m for m in captured if m.startswith("__STATS__:")]
         self.assertEqual(len(stats_msgs), 1)
         stats = json.loads(stats_msgs[0][len("__STATS__:"):])
-        self.assertEqual(stats, {"recovered": 3, "skipped": 0, "total": 3})
+        self.assertEqual(stats, {"recovered": 3, "incomplete": 0, "missing": 0, "total": 3,
+                                 "total_known": True, "cut_off": False})
 
 
 # ── Add footer ─────────────────────────────────────────────────────────────
@@ -2322,3 +2323,218 @@ class TestCompressOnRestrictedFiles(unittest.TestCase):
         self.assertEqual(len(read_pdf(result).pages), 6)
         self.assertEqual(sum(len(p.images) for p in read_pdf(result).pages), 6)
 
+
+
+# ── Repair on damaged files ────────────────────────────────────────────────
+# The files are written by hand so each test can cut them exactly where a
+# real download or a bad disk would: before the page list, inside a page's
+# text, before the last page.
+
+def _stream_object(data, extra=b""):
+    return b"<< /Length %d%s >>\nstream\n" % (len(data), extra) + data + b"\nendstream"
+
+
+def _page_object(contents, media_box=True):
+    box = b" /MediaBox [0 0 300 300]" if media_box else b""
+    return b"<< /Type /Page /Parent 2 0 R%s /Resources << /Font << /F1 3 0 R >> >> /Contents %d 0 R >>" % (box, contents)
+
+
+_FONT = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+
+
+def _says(text):
+    return _stream_object(b"BT /F1 12 Tf 20 150 Td (%s) Tj ET" % text.encode())
+
+
+def raw_pdf(objects):
+    """A PDF with `objects` written in the order given, [(number, body)], and a
+    correct cross-reference table. Returns (bytes, {number: offset})."""
+    out, offsets = bytearray(b"%PDF-1.7\n"), {}
+    for number, body in objects:
+        offsets[number] = len(out)
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    table, size = len(out), max(offsets) + 1
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % size
+    for number in range(1, size):
+        out += (b"%010d 00000 n \n" % offsets[number]) if number in offsets else b"0000000000 65535 f \n"
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (size, table)
+    return bytes(out), offsets
+
+
+_CATALOG = b"<< /Type /Catalog /Pages 2 0 R >>"
+_PAGE_LIST = b"<< /Type /Pages /Kids [11 0 R 21 0 R 31 0 R] /Count 3 >>"
+
+
+def repair(data, password=""):
+    """(output bytes, the counts the page is told)."""
+    import core.pdf_engine as engine
+    import json
+    captured = []
+    original = engine._post_progress
+    engine._post_progress = lambda status_id, pct, msg: captured.append(msg)
+    try:
+        out = process_repair(data, status_id="t", password=password)
+    finally:
+        engine._post_progress = original
+    (stats,) = [json.loads(m[len("__STATS__:"):]) for m in captured if m.startswith("__STATS__:")]
+    return out, stats
+
+
+def page_texts(data):
+    return [p.extract_text().strip() for p in read_pdf(data).pages]
+
+
+class TestRepairDamagedFiles(unittest.TestCase):
+    def test_pages_are_found_when_the_page_list_was_cut_off(self):
+        data, at = raw_pdf([(3, _FONT),
+                            (10, _says("page one")), (11, _page_object(10)),
+                            (20, _says("page two")), (21, _page_object(20)),
+                            (30, _says("page three")), (31, _page_object(30, media_box=False)),
+                            (2, _PAGE_LIST), (1, _CATALOG)])
+        out, stats = repair(data[:at[2]])
+        self.assertEqual(page_texts(out), ["page one", "page two", "page three"])
+        self.assertEqual((stats["recovered"], stats["incomplete"]), (3, 0))
+        self.assertFalse(stats["total_known"], "with the page list gone, there may have been more pages")
+        # Page three lost the size it had; it takes its neighbours'.
+        self.assertEqual([float(v) for v in read_pdf(out).pages[2].mediabox], [0, 0, 300, 300])
+
+    def test_missing_pages_are_counted(self):
+        data, at = raw_pdf([(1, _CATALOG), (2, _PAGE_LIST), (3, _FONT),
+                            (10, _says("page one")), (11, _page_object(10)),
+                            (20, _says("page two")), (21, _page_object(20)),
+                            (30, _says("page three")), (31, _page_object(30))])
+        out, stats = repair(data[:at[30]])
+        self.assertEqual(page_texts(out), ["page one", "page two"])
+        self.assertEqual(stats, {"recovered": 2, "incomplete": 0, "missing": 1, "total": 3,
+                                 "total_known": True, "cut_off": True})
+
+    def test_part_of_the_text_survives_a_cut_through_it(self):
+        import zlib
+        lines = b"BT /F1 8 Tf 20 290 Td " + b"".join(
+            b"(line %d %d) Tj 0 -2 Td " % (i, i * 7919 % 100003) for i in range(400)) + b"ET"
+        packed = zlib.compress(lines)
+        data, at = raw_pdf([(1, _CATALOG), (2, b"<< /Type /Pages /Kids [11 0 R] /Count 1 >>"), (3, _FONT),
+                            (11, _page_object(10)),
+                            (10, _stream_object(packed, b" /Filter /FlateDecode"))])
+        out, stats = repair(data[:at[10] + len(packed) // 2])
+        self.assertIn("line 0 ", page_texts(out)[0])
+        self.assertNotIn("line 399 ", page_texts(out)[0])
+        # Reported as damaged, not as a page that came through whole.
+        self.assertEqual(stats, {"recovered": 0, "incomplete": 1, "missing": 0, "total": 1,
+                                 "total_known": True, "cut_off": True})
+
+    def test_pages_packed_in_an_object_stream_are_found(self):
+        import zlib
+        packed = [(2, _PAGE_LIST.replace(b" 31 0 R", b"").replace(b"/Count 3", b"/Count 2")),
+                  (3, _FONT), (11, _page_object(10)), (21, _page_object(20)), (1, _CATALOG)]
+        header, body = b"", b""
+        for number, obj in packed:
+            header += b"%d %d " % (number, len(body))
+            body += obj + b"\n"
+        payload = zlib.compress(header + body)
+        container = _stream_object(payload, b" /Type /ObjStm /N %d /First %d /Filter /FlateDecode"
+                                   % (len(packed), len(header)))
+        data, at = raw_pdf([(10, _says("page one")), (20, _says("page two")), (40, container), (50, _says("x"))])
+        out, stats = repair(data[:at[50]])            # no cross-reference at all
+        self.assertEqual(page_texts(out), ["page one", "page two"])
+        self.assertEqual(stats["recovered"], 2)
+
+    def test_an_encrypted_file_that_lost_its_end(self):
+        writer = PdfWriter()
+        for text in ("first", "second"):
+            writer.add_page(PdfReader(io.BytesIO(make_pdf_with_text(text))).pages[0])
+        writer.encrypt("pw", algorithm="AES-256")
+        buf = io.BytesIO()
+        writer.write(buf)
+        cut = buf.getvalue()[:buf.getvalue().rfind(b"\nxref")]
+        with self.assertRaisesRegex(ValueError, "Incorrect password"):
+            process_repair(cut, password="wrong")
+        out, stats = repair(cut, password="pw")
+        self.assertEqual(page_texts(out), ["first", "second"])
+        self.assertEqual(stats["recovered"], 2)
+
+    def test_an_intact_file_keeps_its_bookmarks_and_title(self):
+        out = process_repair(make_document(3))
+        reader = read_pdf(out)
+        self.assertEqual(len(reader.pages), 3)
+        self.assertEqual(len(reader.outline), len(read_pdf(make_document(3)).outline))
+        self.assertEqual(reader.metadata.title, read_pdf(make_document(3)).metadata.title)
+
+    def test_a_file_with_nothing_left_says_so(self):
+        for data in (b"%PDF-1.7\n" + bytes(range(256)) * 20, b"not a pdf at all", b""):
+            with self.subTest(data=data[:12]), self.assertRaisesRegex(ValueError, "No readable pages"):
+                process_repair(data)
+
+    def test_a_damaged_file_full_of_false_object_headers(self):
+        """Text that merely looks like objects must not stop the repair."""
+        data, at = raw_pdf([(1, _CATALOG), (2, b"<< /Type /Pages /Kids [11 0 R] /Count 1 >>"), (3, _FONT),
+                            (10, _says("5 0 obj endobj stream 99999999999 0 obj")), (11, _page_object(10))])
+        out, stats = repair(data[:data.rfind(b"xref\n0 ")])
+        self.assertEqual(page_texts(out), ["5 0 obj endobj stream 99999999999 0 obj"])
+        self.assertEqual(stats["recovered"], 1)
+
+
+class TestRepairDoesNotOverclaim(unittest.TestCase):
+    def test_a_lost_object_is_not_filled_in_by_the_new_index(self):
+        """The rebuilt cross-reference took the next free number, which was the
+        number of the page's lost content: the page "had" it and passed."""
+        data, at = raw_pdf([(1, _CATALOG), (2, b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>"), (3, _FONT),
+                            (4, _page_object(5)), (5, _says("gone"))])
+        with self.assertRaisesRegex(ValueError, "No readable pages"):
+            process_repair(data[:at[5]])
+
+    def test_content_that_cannot_be_unpacked_is_not_called_recovered(self):
+        """As when a file was encrypted and the key was in the lost part:
+        pypdf hands back nothing, without an error."""
+        noise = bytes((i * 73 + 41) % 256 for i in range(200))
+        data, at = raw_pdf([(1, _CATALOG), (2, b"<< /Type /Pages /Kids [11 0 R] /Count 1 >>"), (3, _FONT),
+                            (10, _stream_object(noise, b" /Filter /FlateDecode")), (11, _page_object(10))])
+        with self.assertRaisesRegex(ValueError, "No readable pages"):
+            process_repair(data[:data.rfind(b"xref\n0 ")])
+
+    def test_a_stream_whose_length_was_kept_in_a_lost_object(self):
+        content = b"BT /F1 12 Tf 20 150 Td (still here) Tj ET"
+        data, at = raw_pdf([(1, _CATALOG), (2, b"<< /Type /Pages /Kids [11 0 R] /Count 1 >>"), (3, _FONT),
+                            (11, _page_object(10)),
+                            (10, b"<< /Length 12 0 R >>\nstream\n" + content + b"\nendstream"),
+                            (12, str(len(content)).encode())])
+        out, stats = repair(data[:at[12]])
+        self.assertEqual(page_texts(out), ["still here"])
+        self.assertEqual(stats["recovered"], 1)
+
+    def test_something_missing_deep_inside_a_page_is_noticed(self):
+        """A font two levels down, inside a form drawn on the page."""
+        form = _stream_object(b"BT /F9 12 Tf (x) Tj ET",
+                              b" /Type /XObject /Subtype /Form /BBox [0 0 9 9] /Resources << /Font << /F9 30 0 R >> >>")
+        page = (b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 10 0 R "
+                b"/Resources << /XObject << /Fm 20 0 R >> >> >>")
+        data, at = raw_pdf([(1, _CATALOG), (2, b"<< /Type /Pages /Kids [11 0 R] /Count 1 >>"),
+                            (10, _stream_object(b"/Fm Do")), (11, page), (20, form), (30, _FONT)])
+        _, stats = repair(data[:at[30]])
+        self.assertEqual((stats["recovered"], stats["incomplete"]), (0, 1))
+
+
+class TestRepairScanTime(unittest.TestCase):
+    def test_many_headers_that_never_close(self):
+        """Quadratic, this took minutes; linear, well under a second."""
+        import time
+        data = b"%PDF-1.7\n" + b"1 0 obj\n<< " * 200_000 + b">> endobj"
+        start = time.monotonic()
+        with self.assertRaisesRegex(ValueError, "No readable pages"):
+            process_repair(data)
+        self.assertLess(time.monotonic() - start, 30)
+
+
+class TestBulkFailures(unittest.TestCase):
+    def test_the_files_that_failed_are_named(self):
+        import core.pdf_engine as engine
+        import json
+        captured = []
+        original = engine._post_progress
+        engine._post_progress = lambda status_id, pct, msg: captured.append(msg)
+        try:
+            process_bulk("COMPRESS", ["good.pdf", "bad.pdf"], [make_pdf(1), b"not a pdf"], status_id="t")
+        finally:
+            engine._post_progress = original
+        stats = json.loads([m for m in captured if m.startswith("__STATS__:")][-1][len("__STATS__:"):])
+        self.assertEqual(stats, {"succeeded": 1, "failed": ["bad.pdf"]})

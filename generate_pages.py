@@ -59,7 +59,7 @@ TOOLS = [
         'faq': [
             ('Is compressing a PDF really free?', 'Yes, completely free, unlimited use, no account required.'),
             ('Are my PDF files safe when I compress them?', 'Yes. Your files never leave your device. Everything runs in your browser using WebAssembly. NilPDF has no backend server.'),
-            ('How much will my PDF shrink?', 'It depends on the content, PDFs with large images typically compress 30-70%. Text-only PDFs compress less.'),
+            ('How much will my PDF shrink?', 'It depends on the content. PDFs holding large, lightly compressed images shrink the most. Many PDFs are already compact and shrink very little.'),
         ],
         'related': [
             ('merge-pdf', 'Merge PDF'),
@@ -424,11 +424,11 @@ TOOLS = [
         'keywords': 'repair pdf, fix corrupted pdf, recover pdf, pdf repair tool free',
         'bullets': [
             'Recovers pages from truncated or corrupted PDFs',
-            'Skips unreadable pages and saves all recoverable content',
-            'Works on cross-reference table errors',
+            'Tells you which pages came back incomplete or not at all',
+            'Works on a lost or broken cross-reference table',
             'No uploads, your file never leaves your device',
         ],
-        'body_text': 'NilPDF Repair attempts to recover readable pages from corrupted, truncated, or damaged PDF files, entirely in your browser. Pages that cannot be decoded are skipped; all recoverable pages are packaged into a new, clean PDF ready to download. No account required, no data sent to any server.',
+        'body_text': 'NilPDF Repair attempts to recover readable pages from corrupted, truncated, or damaged PDF files, entirely in your browser. Pages still in the file are packaged into a new PDF ready to download, and you are told if any came back incomplete. What was cut off a file cannot be brought back. No account required, no data sent to any server.',
         'how_to_name': 'How to repair a corrupted PDF',
         'how_to_steps': [
             ('Open NilPDF Repair', 'Visit nilpdf.com and select the Repair tool.'),
@@ -439,7 +439,7 @@ TOOLS = [
         'faq': [
             ('Is repairing a PDF really free?', 'Yes, completely free, unlimited use, no account required.'),
             ('Are my PDF files safe when I repair them?', 'Yes. Your files never leave your device. Everything runs in your browser using WebAssembly. NilPDF has no backend server.'),
-            ('What kind of corruption can it fix?', "It recovers from truncated files and cross-reference table errors. Pages that can't be read are skipped; readable pages are saved."),
+            ('What kind of corruption can it fix?', "It recovers pages from cut-off downloads and broken cross-reference tables. It can only recover what is still in the file, and tells you if pages are incomplete or missing."),
         ],
         'related': [
             ('inspect-pdf', 'Inspect PDF'),
