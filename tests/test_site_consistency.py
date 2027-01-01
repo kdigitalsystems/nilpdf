@@ -457,5 +457,41 @@ class TestWorkerActionWiring(unittest.TestCase):
             )
 
 
+@unittest.skipUnless(NODE, "node is needed to run the worker's JavaScript")
+class TestWorkerErrorMessages(unittest.TestCase):
+    """A Python traceback must reach the page as its last sentence only."""
+
+    def plain(self, raw):
+        worker = read("assets/js/pdf_worker.js")
+        function = re.search(r"^function plainMessage\(raw\) \{.*?^\}", worker, re.S | re.M).group(0)
+        script = function + "\nprocess.stdout.write(plainMessage(process.argv[1]))"
+        return subprocess.run([NODE, "-e", script, raw], capture_output=True, text=True, check=True).stdout
+
+    def test_only_the_last_line_of_a_traceback_is_shown(self):
+        head = 'Traceback (most recent call last):\n  File "<exec>", line 1, in f\n'
+        for last, shown in (("ValueError: PDF contains no pages.", "PDF contains no pages."),
+                            ("zlib.error: Error -3 while decompressing data", "Error -3 while decompressing data"),
+                            ("struct.error: unpack requires a buffer", "unpack requires a buffer"),
+                            ("pypdf.errors.PdfStreamError: Stream has ended", "Stream has ended"),
+                            ("MemoryError", "MemoryError")):
+            with self.subTest(last=last):
+                self.assertEqual(self.plain(head + last), shown)
+
+    def test_a_message_that_is_not_a_traceback_is_left_alone(self):
+        self.assertEqual(self.plain("Unknown action: NOPE"), "Unknown action: NOPE")
+
+
+class TestPdfJsOpens(unittest.TestCase):
+    """A pdf.js open without cMapUrl draws no text at all for many Chinese,
+    Japanese and Korean files, and Redact then removes it from the output."""
+
+    def test_every_open_goes_through_the_one_helper(self):
+        app_js = read("assets/js/app.js")
+        self.assertEqual(app_js.count("getDocument("), 1, "open PDFs with openPdf(), not getDocument()")
+
+    def test_character_maps_match_the_pdfjs_version(self):
+        version = re.search(r"pdf\.js/([\d.]+)/pdf\.min\.js", read("index.html")).group(1)
+        self.assertIn(f"pdfjs-dist@{version}/cmaps/", read("assets/js/app.js"))
+
 if __name__ == "__main__":
     unittest.main()

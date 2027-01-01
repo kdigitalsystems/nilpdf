@@ -32,7 +32,9 @@
 
     let worker = null;
     let isReady = false;
-    let pendingAction = null;
+    const queuedJobs = new Map();   // status id -> job waiting for the engine to start
+    const runningTools = new Set(); // status ids of tools with a run under way
+    const engineJobs = new Set();   // ...of those, the ones whose result the engine will deliver
     let pendingCompressInfo = null;
     const pendingStats = {}; // { [statusId]: parsed __STATS__ payload from the last processing run }
     const pendingDownloads = {}; // keyed by status id, since multiple tools can have jobs in flight at once
@@ -52,16 +54,102 @@
         // A module worker is required: Pyodide no longer runs in classic workers.
         worker = new Worker('./assets/js/pdf_worker.js?v=__BUILD_VERSION__', { type: 'module' });
         worker.onmessage = workerMessageHandler;
+        // Without these, a worker that failed to load or died mid-job (a very
+        // large file can run the tab's memory out) left its tool spinning forever.
+        worker.onerror = () => engineFailed('The PDF engine stopped unexpectedly. Press the button again to restart it.');
+        worker.onmessageerror = worker.onerror;
+    }
+
+    /** Give up on this engine, tell every tool waiting on it, and start a fresh
+     *  one the next time a button is pressed. It used to stay half-started: every
+     *  later click said "please wait" until the page was reloaded. */
+    function engineFailed(message) {
+        if (worker) { worker.onmessage = worker.onerror = worker.onmessageerror = null; worker.terminate(); }
+        worker = null;
+        isReady = false;
+        const waiting = new Set([...queuedJobs.keys(), ...engineJobs]);
+        queuedJobs.clear();
+        // A boot failure with nothing queued still has to be seen somewhere.
+        const active = document.querySelector('.active-tool .status-message');
+        if (active) updateStatus(active.id, message, 'text-red');
+        document.querySelectorAll('.status-message.is-loading').forEach(el => updateStatus(el.id, message, 'text-red'));
+        waiting.forEach(statusId => {
+            updateStatus(statusId, message, 'text-red');
+            forgetJob(statusId);
+            finishRun(statusId);
+        });
+    }
+
+    /** Drop whatever was kept for the result of a run that will not deliver one. */
+    function forgetJob(statusId) {
+        pendingFooters[statusId] = false;
+        delete pendingDownloads[statusId];
+        delete pendingStats[statusId];
+        if (statusId === 'compress-status') pendingCompressInfo = null;
+        const bar = progressBarFor(statusId);
+        if (bar) { bar.style.display = 'none'; bar.value = 0; }
+    }
+
+    function actionButton(statusId) {
+        return document.getElementById(statusId === 'status' ? 'merge-btn' : statusId.replace(/-status$/, '-btn'));
+    }
+
+    /** The tool's run is over: its button can be pressed again. */
+    function finishRun(statusId) {
+        runningTools.delete(statusId);
+        engineJobs.delete(statusId);
+        const btn = actionButton(statusId);
+        if (btn) btn.disabled = statusId === 'status' && mergeFilesArray.length < 2;
+    }
+
+    /** The page itself could not carry out a run. */
+    function runFailed(statusId, err) {
+        const msg = err && err.name === 'NotReadableError'
+            ? 'The file could not be read. Choose it again.'
+            : formatProcessingError((err && err.message) || String(err), statusId);
+        updateStatus(statusId, msg, 'text-red');
+        forgetJob(statusId);
+        finishRun(statusId);
+    }
+
+    /** A tool runs once at a time.
+     *
+     *  Results are matched to file names by tool, so pressing a button again
+     *  mid-run started a second job, and the first file downloaded under the
+     *  second one's name. The button stays disabled until the run ends. */
+    function oneRunAtATime() {
+        document.querySelectorAll('button.primary-btn[id$="-btn"]:not([id$="-add-btn"])').forEach(btn => {
+            const statusId = btn.id === 'merge-btn' ? 'status' : btn.id.replace(/-btn$/, '-status');
+            const run = btn.onclick;
+            if (!run || !document.getElementById(statusId)) return;
+            btn.onclick = async event => {
+                if (runningTools.has(statusId)) return;
+                runningTools.add(statusId);
+                btn.disabled = true;
+                try {
+                    await run.call(btn, event);
+                } catch (err) {
+                    // A page that won't draw, say: these used to leave no
+                    // message at all.
+                    runFailed(statusId, err);
+                }
+                if (!engineJobs.has(statusId)) finishRun(statusId);
+            };
+        });
     }
 
     function runWhenReady(statusId, fn) {
         ensureWorker();
-        if (isReady) { fn(); return; }
-        if (pendingAction) {
-            updateStatus(statusId, 'Engine already starting, please wait…', '');
-            return;
-        }
-        pendingAction = fn;
+        engineJobs.add(statusId);
+        // A job that fails before reaching the engine (the file has since been
+        // changed or removed) has to end its run too.
+        const job = async () => {
+            try { await fn(); } catch (err) { runFailed(statusId, err); }
+        };
+        if (isReady) { job(); return; }
+        // Every tool's job is kept: a click in a second tool while the engine
+        // was still starting used to be dropped.
+        queuedJobs.set(statusId, job);
         updateStatus(statusId, 'Starting engine…', '');
         document.getElementById(statusId).classList.add('is-loading');
     }
@@ -83,25 +171,10 @@
             });
 
         } else if (type === 'BOOT_ERROR') {
-            document.querySelectorAll('.status-message').forEach(el => {
-                if (el.textContent.startsWith('Starting') ||
-                    el.textContent.startsWith('Loading') ||
-                    el.textContent.startsWith('Installing') ||
-                    el.textContent.startsWith('Checking') ||
-                    el.textContent.startsWith('Packages')) {
-                    el.textContent = e.data.error || 'Engine failed to load.';
-                    el.className = 'status-message text-red';
-                }
-            });
-            const retryWrap = document.createElement('div');
-            retryWrap.style.cssText = 'margin-top:0.75rem;text-align:center';
-            const retryBtn = document.createElement('button');
-            retryBtn.className = 'secondary-btn';
-            retryBtn.textContent = 'Retry';
-            retryBtn.onclick = () => location.reload();
-            retryWrap.appendChild(retryBtn);
-            const activeSection = document.querySelector('.active-tool');
-            if (activeSection) activeSection.appendChild(retryWrap);
+            engineFailed(`The PDF engine could not start (${e.data.error || 'unknown error'}). Check your connection, then press the button again.`);
+
+        } else if (type === 'ENGINE_DEAD') {
+            engineFailed('The PDF engine crashed on this file. Press the button again to restart it, or try a smaller file.');
 
         } else if (type === 'SYSTEM_READY') {
             isReady = true;
@@ -119,11 +192,9 @@
             updateStatus("status", mergeFilesArray.length >= 2
                 ? `${mergeFilesArray.length} files ready.`
                 : "Add at least 2 PDFs to merge.", "");
-            if (pendingAction) {
-                const fn = pendingAction;
-                pendingAction = null;
-                fn();
-            }
+            const jobs = [...queuedJobs.values()];
+            queuedJobs.clear();
+            jobs.forEach(fn => fn());
 
         } else if (type === 'PROGRESS') {
             if (e.data.msg.startsWith('__STATS__:')) {
@@ -142,11 +213,6 @@
             }
 
         } else if (type === 'SUCCESS') {
-            if (id === 'checkredact-status') {
-                renderRedactionReport(JSON.parse(new TextDecoder().decode(result)));
-                incrementCounter('checkredact');
-                return;
-            }
             if (pendingFooters[id] && !isZip && !isText) {
                 pendingFooters[id] = false;
                 const transferBuf = result instanceof Uint8Array ? result : new Uint8Array(result);
@@ -154,6 +220,13 @@
                     { id, action: 'ADD_FOOTER', payload: { buffer: transferBuf, password: '' } },
                     [transferBuf.buffer]
                 );
+                return;
+            }
+            // The run is over, whatever happens while showing its result.
+            finishRun(id);
+            if (id === 'checkredact-status') {
+                renderRedactionReport(JSON.parse(new TextDecoder().decode(result)));
+                incrementCounter('checkredact');
                 return;
             }
 
@@ -176,7 +249,7 @@
             }
 
             a.click();
-            URL.revokeObjectURL(url);
+            revokeLater(url);
             incrementCounter(toolForJob(id));
             if (!sessionStorage.getItem('nilpdf_nudged')) {
                 sessionStorage.setItem('nilpdf_nudged', '1');
@@ -213,26 +286,37 @@
                 updateStatus(id, msg, "text-green");
             } else if (id === 'repair-status' && pendingStats[id] && !isZip) {
                 const s = pendingStats[id];
-                const warnings = s.skipped > 0 ? `, ${s.skipped} page(s) could not be recovered` : '';
-                updateStatus(id, `Done: recovered ${s.recovered} of ${s.total} page(s)${warnings}. Please check the downloaded file opens correctly before relying on it.`, "text-green");
+                const lost = [
+                    s.incomplete && `${s.incomplete} came back with text or images missing`,
+                    s.missing && `${s.missing} could not be found`,
+                    !s.total_known && 'the list of pages was lost, so there may have been more',
+                ].filter(Boolean);
+                const summary = lost.length
+                    ? `recovered ${s.recovered} ${s.total_known ? `of ${s.total} ` : ''}page(s) in full; ${lost.join('; ')}`
+                    : `recovered all ${s.total} page(s)`;
+                // A cut-off file can hold an older copy of a page than the one lost.
+                const check = s.cut_off ? 'The file was cut off, so check the pages for missing changes'
+                    : 'Check the downloaded file before relying on it';
+                updateStatus(id, `Done: ${summary}. ${check}.`, lost.length ? "text-red" : "text-green");
             } else if (id === 'anonymize-status' && pendingStats[id] && !isZip) {
                 const s = pendingStats[id];
                 updateStatus(id, `Done: removed ${s.removedCount} metadata field(s): ${s.removedFields.join(', ') || 'none found'}.`, "text-green");
+            } else if (isZip && pendingStats[id]?.failed?.length) {
+                const { succeeded, failed } = pendingStats[id];
+                const names = failed.slice(0, 3).join(', ') + (failed.length > 3 ? `, and ${failed.length - 3} more` : '');
+                updateStatus(id, `Downloaded ${succeeded} file(s), but ${failed.length} could not be processed: ${names}. The zip has a note for each.`, "text-red");
             } else {
                 updateStatus(id, "Done! File downloaded.", "text-green");
             }
             delete pendingStats[id];
-            pendingCompressInfo = null;
+            if (id === 'compress-status') pendingCompressInfo = null;
             const doneBar = progressBarFor(id);
             if (doneBar) { doneBar.style.display = 'none'; doneBar.value = 0; }
 
         } else if (type === 'ERROR') {
             updateStatus(id, formatProcessingError(error, id), "text-red");
-            pendingFooters[id] = false;
-            delete pendingDownloads[id];
-            pendingCompressInfo = null;
-            const errBar = progressBarFor(id);
-            if (errBar) { errBar.style.display = 'none'; errBar.value = 0; }
+            forgetJob(id);
+            finishRun(id);
         }
     };
 
@@ -259,6 +343,9 @@
         }
         return `Something went wrong while processing this file: ${msg}. If this keeps happening, please report it using the feedback button.`;
     }
+
+    // Some browsers cancel a download whose URL is revoked straight after the click.
+    function revokeLater(url) { setTimeout(() => URL.revokeObjectURL(url), 60_000); }
 
     function setAllStatus(msg, cls) {
         document.querySelectorAll('.status-message').forEach(el => {
@@ -473,6 +560,17 @@
     }
 
     /** 5. SHARED HELPERS **/
+    /** Every pdf.js open goes through here.
+     *
+     *  Many Chinese, Japanese and Korean PDFs name a standard character map
+     *  that pdf.js does not have built in. Without cMapUrl it draws none of
+     *  that text: previews were blank, and because Redact rebuilds pages from
+     *  what is drawn, its output lost the text too. */
+    const PDFJS_CMAPS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/cmaps/';
+    function openPdf(data, password) {
+        return pdfjsLib.getDocument({ data, password: password || undefined, cMapUrl: PDFJS_CMAPS, cMapPacked: true }).promise;
+    }
+
     async function toUint8(file) { return new Uint8Array(await file.arrayBuffer()); }
     async function toUint8All(files) { return Promise.all(Array.from(files).map(toUint8)); }
 
@@ -717,7 +815,7 @@
             list.appendChild(li);
         });
         const count = mergeFilesArray.length;
-        document.getElementById('merge-btn').disabled = count < 2;
+        document.getElementById('merge-btn').disabled = count < 2 || runningTools.has('status');
         updateStatus('status', count === 0
             ? 'Add at least 2 PDFs to merge.'
             : count === 1 ? '1 file added, need at least one more.'
@@ -840,7 +938,7 @@
         updateStatus('split-status', `Loading ${f.name}...`, '');
         try {
             const password = document.getElementById('split-password').value;
-            const pdf = await pdfjsLib.getDocument({ data: await f.arrayBuffer(), password: password || undefined }).promise;
+            const pdf = await openPdf(await f.arrayBuffer(), password);
             splitTotalPages = pdf.numPages;
             updateStatus('split-status', `${f.name}, ${splitTotalPages} page(s)`, 'text-green');
             validateSplitRange();
@@ -895,9 +993,10 @@
         if (!check.ok) { updateStatus('split-status', check.msg, 'text-red'); return; }
         if (check.warn) updateStatus('split-status', check.warn, '');
         const password = document.getElementById('split-password').value;
-        const buffer   = await toUint8(sInput.files[0]);
+        const file     = sInput.files[0];
+        const buffer   = await toUint8(file);
         const multi    = document.getElementById('split-multi').checked;
-        const fname    = sInput.files[0].name;
+        const fname    = file.name;
         if (multi) {
             const groups = range.replace(/\s/g, '').split(',').map(p => parseRangePart(p)).filter(g => g.length);
             if (!groups.length) { updateStatus('split-status', 'Enter valid page ranges.', 'text-red'); return; }
@@ -935,7 +1034,7 @@
         let pdf;
         try {
             const password = document.getElementById('reorder-password').value;
-            pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer(), password: password || undefined }).promise;
+            pdf = await openPdf(await file.arrayBuffer(), password);
         } catch (err) {
             if (err.name === 'PasswordException') {
                 document.getElementById('reorder-password').style.display = 'block';
@@ -957,10 +1056,13 @@
     bindSimpleDrop('drop-zone-reorder', rInput);
 
     document.getElementById('reorder-btn').onclick = async () => {
+        const check = validateFileSizes([rInput.files[0]]);
+        if (!check.ok) { updateStatus('reorder-status', check.msg, 'text-red'); return; }
         const order    = Array.from(document.getElementById('thumbnail-grid').children).map(el => parseInt(el.dataset.index));
         const password = document.getElementById('reorder-password').value;
-        const buffer   = await toUint8(rInput.files[0]);
-        pendingDownloads['reorder-status'] = stem(rInput.files[0].name) + '_reordered.pdf';
+        const file     = rInput.files[0];
+        const buffer   = await toUint8(file);
+        pendingDownloads['reorder-status'] = stem(file.name) + '_reordered.pdf';
         runWhenReady('reorder-status', () => {
             pendingFooters['reorder-status'] = document.getElementById('reorder-footer')?.checked ?? false;
             updateStatus('reorder-status', 'Saving new order...', '');
@@ -985,7 +1087,7 @@
         updateStatus('rotate-status', `Loading ${f.name}...`, '');
         try {
             const password = document.getElementById('rotate-password').value;
-            const pdf = await pdfjsLib.getDocument({ data: await f.arrayBuffer(), password: password || undefined }).promise;
+            const pdf = await openPdf(await f.arrayBuffer(), password);
             rotateTotalPages = pdf.numPages;
             updateStatus('rotate-status', `${f.name}, ${rotateTotalPages} page(s)`, 'text-green');
             await renderThumbnailGrid(grid, pdf, {
@@ -1070,8 +1172,9 @@
             return;
         }
         const password = document.getElementById('rotate-password').value;
-        const buffer   = await toUint8(rotateInput.files[0]);
-        pendingDownloads['rotate-status'] = stem(rotateInput.files[0].name) + '_rotated.pdf';
+        const file     = rotateInput.files[0];
+        const buffer   = await toUint8(file);
+        pendingDownloads['rotate-status'] = stem(file.name) + '_rotated.pdf';
         runWhenReady('rotate-status', () => {
             pendingFooters['rotate-status'] = document.getElementById('rotate-footer')?.checked ?? false;
             updateStatus('rotate-status', 'Rotating pages...', '');
@@ -1096,7 +1199,7 @@
         updateStatus('remove-status', `Loading ${f.name}...`, '');
         try {
             const password = document.getElementById('remove-password').value;
-            const pdf = await pdfjsLib.getDocument({ data: await f.arrayBuffer(), password: password || undefined }).promise;
+            const pdf = await openPdf(await f.arrayBuffer(), password);
             removeTotalPages = pdf.numPages;
             updateStatus('remove-status', `${f.name}, ${removeTotalPages} page(s)`, 'text-green');
             await renderThumbnailGrid(grid, pdf, {
@@ -1166,8 +1269,9 @@
             updateStatus('remove-status', 'Cannot remove all pages, at least one must remain.', 'text-red'); return;
         }
         const password = document.getElementById('remove-password').value;
-        const buffer   = await toUint8(removeInput.files[0]);
-        pendingDownloads['remove-status'] = stem(removeInput.files[0].name) + '_pages_removed.pdf';
+        const file     = removeInput.files[0];
+        const buffer   = await toUint8(file);
+        pendingDownloads['remove-status'] = stem(file.name) + '_pages_removed.pdf';
         runWhenReady('remove-status', () => {
             pendingFooters['remove-status'] = document.getElementById('remove-footer')?.checked ?? false;
             updateStatus('remove-status', 'Removing pages...', '');
@@ -1191,8 +1295,9 @@
         if (!check.ok) { updateStatus('totext-status', check.msg, 'text-red'); return; }
         if (check.warn) updateStatus('totext-status', check.warn, '');
         const password = document.getElementById('totext-password').value;
-        const buffer   = await toUint8(totextInput.files[0]);
-        pendingDownloads['totext-status'] = stem(totextInput.files[0].name) + '.txt';
+        const file     = totextInput.files[0];
+        const buffer   = await toUint8(file);
+        pendingDownloads['totext-status'] = stem(file.name) + '.txt';
         runWhenReady('totext-status', () => {
             pendingFooters['totext-status'] = false;
             updateStatus('totext-status', 'Extracting text...', '');
@@ -1221,7 +1326,8 @@
         const password = document.getElementById('topng-password').value;
         updateStatus('topng-status', 'Rendering pages...', '');
         try {
-            const pdf      = await pdfjsLib.getDocument({ data: await topngInput.files[0].arrayBuffer(), password: password || undefined }).promise;
+            const file     = topngInput.files[0];
+            const pdf      = await openPdf(await file.arrayBuffer(), password);
             const numPages = pdf.numPages;
             const blobs    = [];
             for (let i = 1; i <= numPages; i++) {
@@ -1235,12 +1341,12 @@
                 const blob = await new Promise(res => canvas.toBlob(res, mimeType, 0.92));
                 blobs.push({ blob, name: `page_${String(i).padStart(3, '0')}.${ext}` });
             }
-            const topngBase = stem(topngInput.files[0].name);
+            const topngBase = stem(file.name);
             if (numPages === 1) {
                 const url = URL.createObjectURL(blobs[0].blob);
                 const a   = document.createElement('a');
                 a.href = url; a.download = `${topngBase}_page_1.${ext}`; a.click();
-                URL.revokeObjectURL(url);
+                revokeLater(url);
                 incrementCounter('topng');
                 if (!sessionStorage.getItem('nilpdf_nudged')) {
                     sessionStorage.setItem('nilpdf_nudged', '1');
@@ -1255,7 +1361,7 @@
                 const url = URL.createObjectURL(zipBlob);
                 const a   = document.createElement('a');
                 a.href = url; a.download = `${topngBase}_images.zip`; a.click();
-                URL.revokeObjectURL(url);
+                revokeLater(url);
                 incrementCounter('topng');
                 if (!sessionStorage.getItem('nilpdf_nudged')) {
                     sessionStorage.setItem('nilpdf_nudged', '1');
@@ -1298,7 +1404,7 @@
             list.appendChild(li);
         });
         const count = topdfFilesArray.length;
-        document.getElementById('topdf-btn').disabled = count === 0;
+        document.getElementById('topdf-btn').disabled = count === 0 || runningTools.has('topdf-status');
         updateStatus('topdf-status', count === 0
             ? 'Add JPG or PNG images to convert.'
             : `${count} image(s) ready, drag to reorder.`,
@@ -1318,6 +1424,58 @@
     topdfInput.onchange = () => { addTopdfFiles(topdfInput.files); topdfInput.value = ''; };
     bindDrop('drop-zone-topdf', files => addTopdfFiles(files));
 
+    /** The EXIF orientation of a JPEG, 1 to 8; 1 (upright) if it has none.
+     *  A phone stores a portrait photo as a landscape one plus this tag. */
+    function jpegOrientation(bytes) {
+        try {
+            const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+            let at = 2;                                              // past the start-of-image marker
+            while (at + 4 <= view.byteLength && view.getUint8(at) === 0xFF) {
+                const marker = view.getUint8(at + 1);
+                if (marker === 0xDA) break;                          // the image data: no more headers
+                const length = view.getUint16(at + 2);
+                if (marker === 0xE1 && view.getUint32(at + 4) === 0x45786966) {        // "Exif"
+                    const tiff = at + 10;
+                    const little = view.getUint16(tiff) === 0x4949;
+                    const ifd = tiff + view.getUint32(tiff + 4, little);
+                    const entries = view.getUint16(ifd, little);
+                    for (let i = 0; i < entries; i++) {
+                        const entry = ifd + 2 + i * 12;
+                        if (view.getUint16(entry, little) === 0x0112) {
+                            const value = view.getUint16(entry + 8, little);
+                            return value >= 1 && value <= 8 ? value : 1;
+                        }
+                    }
+                    return 1;
+                }
+                at += 2 + length;
+            }
+        } catch (_) { /* a damaged header: treat the photo as upright */ }
+        return 1;
+    }
+
+    /** A page showing `img` the way up its orientation tag says. The picture's
+     *  data is placed as it is, turned by the page's drawing matrix, so nothing
+     *  is re-compressed. */
+    function addImagePage(pdfDoc, img, orientation) {
+        const w = img.width, h = img.height;
+        const matrix = [
+            [ 1, 0, 0,  1, 0, 0],   // 1: upright
+            [-1, 0, 0,  1, w, 0],   // 2: mirrored
+            [-1, 0, 0, -1, w, h],   // 3: upside down
+            [ 1, 0, 0, -1, 0, h],   // 4: mirrored, upside down
+            [ 0, -1, -1, 0, h, w],  // 5: mirrored, quarter turn
+            [ 0, -1,  1, 0, 0, w],  // 6: turn clockwise to view
+            [ 0,  1,  1, 0, 0, 0],  // 7: mirrored, the other quarter turn
+            [ 0,  1, -1, 0, h, 0],  // 8: turn anticlockwise to view
+        ][orientation - 1];
+        const page = pdfDoc.addPage(orientation >= 5 ? [h, w] : [w, h]);
+        const { pushGraphicsState, popGraphicsState, concatTransformationMatrix } = PDFLib;
+        page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...matrix));
+        page.drawImage(img, { x: 0, y: 0, width: w, height: h });
+        page.pushOperators(popGraphicsState());
+    }
+
     document.getElementById('topdf-btn').onclick = async () => {
         if (topdfFilesArray.length === 0) { updateStatus('topdf-status', 'Add at least one image.', 'text-red'); return; }
         const check = validateFileSizes(topdfFilesArray.map(i => i.file));
@@ -1328,37 +1486,50 @@
             const { PDFDocument } = PDFLib;
             const pdfDoc = await PDFDocument.create();
             let added = 0;
-            for (let i = 0; i < topdfFilesArray.length; i++) {
-                const file  = topdfFilesArray[i].file;
-                updateStatus('topdf-status', `Adding image ${i + 1} of ${topdfFilesArray.length}...`, '');
+            const skipped = [];
+            const pictures = [...topdfFilesArray];   // the list can change while this runs
+            for (let i = 0; i < pictures.length; i++) {
+                const file  = pictures[i].file;
+                updateStatus('topdf-status', `Adding image ${i + 1} of ${pictures.length}...`, '');
                 const bytes = new Uint8Array(await file.arrayBuffer());
                 const mime  = file.type;
-                let img;
+                let img, orientation = 1;
                 try {
-                    if (mime === 'image/jpeg' || mime === 'image/jpg') img = await pdfDoc.embedJpg(bytes);
+                    if (mime === 'image/jpeg' || mime === 'image/jpg') {
+                        orientation = jpegOrientation(bytes);
+                        img = await pdfDoc.embedJpg(bytes);
+                    }
                     else if (mime === 'image/png') img = await pdfDoc.embedPng(bytes);
-                    else { updateStatus('topdf-status', `Skipped "${file.name}": only JPG and PNG are supported.`, 'text-red'); continue; }
-                } catch (e) { updateStatus('topdf-status', `Skipped "${file.name}": ${e.message}`, 'text-red'); continue; }
-                const page = pdfDoc.addPage([img.width, img.height]);
-                page.drawImage(img, { x: 0, y: 0, width: img.width, height: img.height });
+                    else { skipped.push(`"${file.name}" (only JPG and PNG are supported)`); continue; }
+                } catch (e) { skipped.push(`"${file.name}" (${e.message})`); continue; }
+                addImagePage(pdfDoc, img, orientation);
                 added++;
             }
-            if (added === 0) { updateStatus('topdf-status', 'No valid images were added.', 'text-red'); return; }
+            // Reported at the end: a message set inside the loop was replaced by
+            // the next one before anyone could read it.
+            if (added === 0) {
+                updateStatus('topdf-status', `No images were added. Skipped ${skipped.join(', ')}.`, 'text-red');
+                return;
+            }
             const pdfBytes = await pdfDoc.save();
             const blob = new Blob([pdfBytes], { type: 'application/pdf' });
             const url  = URL.createObjectURL(blob);
             const a    = document.createElement('a');
-            const topdfName = topdfFilesArray.length === 1
-                ? stem(topdfFilesArray[0].file.name) + '_converted.pdf'
+            const topdfName = pictures.length === 1
+                ? stem(pictures[0].file.name) + '_converted.pdf'
                 : 'images_combined.pdf';
             a.href = url; a.download = topdfName; a.click();
-            URL.revokeObjectURL(url);
+            revokeLater(url);
             incrementCounter('topdf');
             if (!sessionStorage.getItem('nilpdf_nudged')) {
                 sessionStorage.setItem('nilpdf_nudged', '1');
                 setTimeout(showShareNudge, 1800);
             }
-            updateStatus('topdf-status', `Done! PDF with ${added} page(s) downloaded.`, 'text-green');
+            if (skipped.length) {
+                updateStatus('topdf-status', `PDF with ${added} page(s) downloaded, but skipped ${skipped.join(', ')}.`, 'text-red');
+            } else {
+                updateStatus('topdf-status', `Done! PDF with ${added} page(s) downloaded.`, 'text-green');
+            }
         } catch (err) {
             updateStatus('topdf-status', formatProcessingError(err.message), 'text-red');
         }
@@ -1386,8 +1557,9 @@
         if (check.warn) updateStatus('watermark-status', check.warn, '');
         const opacity  = parseInt(document.getElementById('watermark-opacity').value) / 100;
         const password = document.getElementById('watermark-password').value;
-        const buffer   = await toUint8(watermarkInput.files[0]);
-        pendingDownloads['watermark-status'] = stem(watermarkInput.files[0].name) + '_watermarked.pdf';
+        const file     = watermarkInput.files[0];
+        const buffer   = await toUint8(file);
+        pendingDownloads['watermark-status'] = stem(file.name) + '_watermarked.pdf';
         runWhenReady('watermark-status', () => {
             pendingFooters['watermark-status'] = document.getElementById('watermark-footer')?.checked ?? false;
             updateStatus('watermark-status', 'Applying watermark...', '');
@@ -1413,8 +1585,9 @@
         const position = document.getElementById('pagenums-position').value;
         const startNum = Math.max(1, parseInt(document.getElementById('pagenums-start').value) || 1);
         const password = document.getElementById('pagenums-password').value;
-        const buffer   = await toUint8(pagenumInput.files[0]);
-        pendingDownloads['pagenums-status'] = stem(pagenumInput.files[0].name) + '_numbered.pdf';
+        const file     = pagenumInput.files[0];
+        const buffer   = await toUint8(file);
+        pendingDownloads['pagenums-status'] = stem(file.name) + '_numbered.pdf';
         runWhenReady('pagenums-status', () => {
             pendingFooters['pagenums-status'] = document.getElementById('pagenums-footer')?.checked ?? false;
             updateStatus('pagenums-status', 'Adding page numbers...', '');
@@ -1506,7 +1679,7 @@
         const password = document.getElementById('inspect-password').value;
         try {
             const buf  = await inspectInput.files[0].arrayBuffer();
-            const pdf  = await pdfjsLib.getDocument({ data: buf, password: password || undefined }).promise;
+            const pdf  = await openPdf(buf, password);
             const meta = await pdf.getMetadata();
             buildInspectResults(inspectInput.files[0], pdf, meta.info || {});
             updateStatus('inspect-status', `Done: ${pdf.numPages} page(s) inspected.`, 'text-green');
@@ -1534,8 +1707,9 @@
         if (!check.ok) { updateStatus('repair-status', check.msg, 'text-red'); return; }
         if (check.warn) updateStatus('repair-status', check.warn, '');
         const password = document.getElementById('repair-password').value;
-        const buffer   = await toUint8(repairInput.files[0]);
-        pendingDownloads['repair-status'] = stem(repairInput.files[0].name) + '_repaired.pdf';
+        const file     = repairInput.files[0];
+        const buffer   = await toUint8(file);
+        pendingDownloads['repair-status'] = stem(file.name) + '_repaired.pdf';
         runWhenReady('repair-status', () => {
             updateStatus('repair-status', 'Attempting recovery…', '');
             worker.postMessage({ id: 'repair-status', action: 'REPAIR', payload: { buffer, password } }, [buffer.buffer]);
@@ -1611,11 +1785,47 @@
             found || incomplete ? 'text-red' : 'text-green');
     }
 
+    /** Draw a page that things will be placed on, and return how it was drawn.
+     *
+     *  With a mouse it stays at 1.5x and the box around it scrolls. A finger
+     *  cannot scroll that box, because it is drawing or dragging on it, so on a
+     *  touch or narrow screen the whole page is fitted to the screen instead,
+     *  at the screen's own resolution so the text stays legible. Positions are
+     *  worked out in the returned CSS pixels, never in canvas.width. */
+    async function drawEditorPage(page, canvas, wrap) {
+        const fitted = window.matchMedia('(pointer: coarse), (max-width: 700px)').matches;
+        wrap.classList.toggle('is-fitted', fitted);
+        let scale = 1.5, ratio = 1;
+        if (fitted) {
+            const size = page.getViewport({ scale: 1 });
+            // A tool that isn't showing has no width; estimate it from the screen.
+            const room = (wrap.parentElement.clientWidth || document.documentElement.clientWidth - 84) - 2;
+            if (room > 0) scale = Math.min(scale, room / size.width, (window.innerHeight * 0.75) / size.height);
+            ratio = Math.min(window.devicePixelRatio || 1, 3);
+        }
+        const viewport = page.getViewport({ scale });
+        const width = Math.floor(viewport.width), height = Math.floor(viewport.height);
+        canvas.width = Math.floor(viewport.width * ratio);
+        canvas.height = Math.floor(viewport.height * ratio);
+        canvas.style.width = width + 'px';
+        canvas.style.height = height + 'px';
+        await page.render({
+            canvasContext: canvas.getContext('2d'), viewport,
+            transform: ratio === 1 ? null : [ratio, 0, 0, ratio, 0, 0],
+        }).promise;
+        return { scale, viewWidth: width, viewHeight: height };
+    }
+
+    /** Turning the phone changes what fits: draw again. Items are kept in page
+     *  units, so nothing placed is lost. */
+    function redrawWhenTurned(draw) {
+        window.matchMedia('(orientation: portrait)').addEventListener('change', () => requestAnimationFrame(draw));
+    }
+
     /** ════ REDACT / EDIT (shared page-editor: click to add text, optionally draw redaction boxes) ════ */
     function initPageEditor({ prefix, allowBoxes, suffix, emptyEditsMsg }) {
         const input = document.getElementById(`${prefix}-upload`);
-        const SCALE = 1.5;
-        const state = { pdfDoc: null, currentPage: 0, totalPages: 0, pageEdits: {}, idCounter: 0, mode: 'redact', file: null };
+        const state = { scale: 1.5, viewWidth: 0, viewHeight: 0, pdfDoc: null, currentPage: 0, totalPages: 0, pageEdits: {}, idCounter: 0, mode: 'redact', file: null };
         const el = id => document.getElementById(`${prefix}-${id}`);
 
         if (allowBoxes) {
@@ -1626,7 +1836,9 @@
             state.mode = mode;
             el('mode-redact').classList.toggle('active', mode === 'redact');
             el('mode-text').classList.toggle('active', mode === 'text');
+            el('overlay').classList.toggle('is-drawing', mode === 'redact');
         }
+        if (allowBoxes) el('overlay').classList.add('is-drawing');
 
         input.onchange = async () => {
             const f = input.files[0];
@@ -1638,7 +1850,7 @@
             updateStatus(`${prefix}-status`, `Loading ${f.name}...`, '');
             try {
                 const password = el('password').value;
-                state.pdfDoc = await pdfjsLib.getDocument({ data: await f.arrayBuffer(), password: password || undefined }).promise;
+                state.pdfDoc = await openPdf(await f.arrayBuffer(), password);
                 state.totalPages = state.pdfDoc.numPages;
                 el('workspace').style.display = '';
                 await renderPage();
@@ -1652,17 +1864,14 @@
             }
         };
         bindSimpleDrop(`drop-zone-${prefix}`, input);
+        redrawWhenTurned(() => { if (state.pdfDoc) renderPage(); });
 
         function renderPage() {
             return (renderPage.latest ||= latestOnly(drawPage, () => el('overlay')))();
         }
         async function drawPage() {
             const page = await state.pdfDoc.getPage(state.currentPage + 1);
-            const viewport = page.getViewport({ scale: SCALE });
-            const canvas = el('canvas');
-            canvas.width = viewport.width;
-            canvas.height = viewport.height;
-            await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+            Object.assign(state, await drawEditorPage(page, el('canvas'), el('canvas-wrap')));
             el('page-indicator').textContent = `Page ${state.currentPage + 1} / ${state.totalPages}`;
             el('prev-page').disabled = state.currentPage === 0;
             el('next-page').disabled = state.currentPage === state.totalPages - 1;
@@ -1671,24 +1880,23 @@
 
         function renderOverlay() {
             const overlay = el('overlay');
-            const canvas  = el('canvas');
-            overlay.style.width  = canvas.width + 'px';
-            overlay.style.height = canvas.height + 'px';
+            overlay.style.width  = state.viewWidth + 'px';
+            overlay.style.height = state.viewHeight + 'px';
             overlay.innerHTML = '';
             const items = state.pageEdits[state.currentPage] || [];
             items.forEach(item => {
                 const box = document.createElement('div');
                 if (item.type === 'redact') {
                     box.className = 'redact-box';
-                    box.style.left   = (item.x * SCALE) + 'px';
-                    box.style.top    = (canvas.height - (item.y + item.height) * SCALE) + 'px';
-                    box.style.width  = (item.width * SCALE) + 'px';
-                    box.style.height = (item.height * SCALE) + 'px';
+                    box.style.left   = (item.x * state.scale) + 'px';
+                    box.style.top    = (state.viewHeight - (item.y + item.height) * state.scale) + 'px';
+                    box.style.width  = (item.width * state.scale) + 'px';
+                    box.style.height = (item.height * state.scale) + 'px';
                 } else {
                     box.className = 'redact-text-box';
-                    box.style.left = (item.x * SCALE) + 'px';
-                    box.style.top  = (canvas.height - (item.y + item.size) * SCALE) + 'px';
-                    box.style.fontSize = (item.size * SCALE) + 'px';
+                    box.style.left = (item.x * state.scale) + 'px';
+                    box.style.top  = (state.viewHeight - (item.y + item.size) * state.scale) + 'px';
+                    box.style.fontSize = (item.size * state.scale) + 'px';
                     box.textContent = item.text;
                 }
                 const rm = document.createElement('button');
@@ -1709,21 +1917,19 @@
         }
 
         function addBox(pxLeft, pxTop, pxWidth, pxHeight) {
-            const canvas = el('canvas');
-            const x = pxLeft / SCALE;
-            const width  = pxWidth  / SCALE;
-            const height = pxHeight / SCALE;
-            const y = (canvas.height - pxTop - pxHeight) / SCALE;
+            const x = pxLeft / state.scale;
+            const width  = pxWidth  / state.scale;
+            const height = pxHeight / state.scale;
+            const y = (state.viewHeight - pxTop - pxHeight) / state.scale;
             const items = state.pageEdits[state.currentPage] || (state.pageEdits[state.currentPage] = []);
             items.push({ id: ++state.idCounter, type: 'redact', x, y, width, height });
             renderOverlay();
         }
 
         function addText(px, py, text) {
-            const canvas = el('canvas');
             const size = 14;
-            const x = px / SCALE;
-            const y = (canvas.height - py) / SCALE - size;
+            const x = px / state.scale;
+            const y = (state.viewHeight - py) / state.scale - size;
             const items = state.pageEdits[state.currentPage] || (state.pageEdits[state.currentPage] = []);
             items.push({ id: ++state.idCounter, type: 'text', x, y, text, size });
             renderOverlay();
@@ -1761,7 +1967,8 @@
                 const h    = parseFloat(dragEl.style.height) || 0;
                 dragEl.remove();
                 dragStart = null; dragEl = null; dragPointerId = null;
-                if (w > 3 && h > 3) addBox(left, top, w, h);
+                // Cancelled means the browser took the gesture over (a pinch).
+                if (e.type !== 'pointercancel' && w > 3 && h > 3) addBox(left, top, w, h);
             }
 
             overlay.addEventListener('pointerdown', e => {
@@ -1787,10 +1994,15 @@
                     overlay.addEventListener('pointermove', onPointerMove);
                     overlay.addEventListener('pointerup', onPointerUp);
                     overlay.addEventListener('pointercancel', onPointerUp);
-                } else {
-                    const text = prompt('Text to add on this page:');
-                    if (text && text.trim()) addText(px, py, text.trim());
                 }
+            });
+            // Text goes where the page is clicked or tapped. Not on pointerdown:
+            // that fires as a finger starts to scroll, too.
+            overlay.addEventListener('click', e => {
+                if (e.target !== overlay || (allowBoxes && state.mode === 'redact')) return;
+                const { px, py } = pointerPos(e);
+                const text = prompt('Text to add on this page:');
+                if (text && text.trim()) addText(px, py, text.trim());
             });
         })();
 
@@ -1853,8 +2065,9 @@
                 }
 
                 const password = el('password').value;
-                const buffer = await toUint8(state.file);
-                pendingDownloads[`${prefix}-status`] = stem(state.file.name) + suffix;
+                const file   = state.file;
+                const buffer = await toUint8(file);
+                pendingDownloads[`${prefix}-status`] = stem(file.name) + suffix;
                 runWhenReady(`${prefix}-status`, () => {
                     pendingFooters[`${prefix}-status`] = el('footer')?.checked ?? false;
                     updateStatus(`${prefix}-status`, 'Rebuilding redacted pages...', '');
@@ -1876,8 +2089,9 @@
             if (!check.ok) { updateStatus(`${prefix}-status`, check.msg, 'text-red'); return; }
             if (check.warn) updateStatus(`${prefix}-status`, check.warn, '');
             const password = el('password').value;
-            const buffer   = await toUint8(state.file);
-            pendingDownloads[`${prefix}-status`] = stem(state.file.name) + suffix;
+            const file     = state.file;
+            const buffer   = await toUint8(file);
+            pendingDownloads[`${prefix}-status`] = stem(file.name) + suffix;
             runWhenReady(`${prefix}-status`, () => {
                 pendingFooters[`${prefix}-status`] = el('footer')?.checked ?? false;
                 updateStatus(`${prefix}-status`, 'Applying edits...', '');
@@ -1898,7 +2112,6 @@
     /** ════ SIGN ══════════════════════════════════════════════════════════════ */
     (function initSignTool() {
         const input = document.getElementById('sign-upload');
-        const SCALE = 1.5;
         const SAVED_SIG_KEY = 'nilpdf_saved_signature';
         const FONT_FAMILY_MAP = {
             'sign-font-dancing': 'Dancing Script',
@@ -1907,6 +2120,7 @@
             'sign-font-sacramento': 'Sacramento',
         };
         const state = {
+            scale: 1.5, viewWidth: 0, viewHeight: 0,
             pdfDoc: null, currentPage: 0, totalPages: 0, file: null,
             pageItems: {},  // { pageIndex: [{ id, dataUrl, x, y, width, height }] }, PDF points, bottom-left origin
             idCounter: 0,
@@ -1928,7 +2142,7 @@
             updateStatus('sign-status', `Loading ${f.name}...`, '');
             try {
                 const password = el('password').value;
-                state.pdfDoc = await pdfjsLib.getDocument({ data: await f.arrayBuffer(), password: password || undefined }).promise;
+                state.pdfDoc = await openPdf(await f.arrayBuffer(), password);
                 state.totalPages = state.pdfDoc.numPages;
                 el('workspace').style.display = '';
                 await renderSignPage();
@@ -1942,17 +2156,14 @@
             }
         };
         bindSimpleDrop('drop-zone-sign', input);
+        redrawWhenTurned(() => { if (state.pdfDoc) renderSignPage(); });
 
         function renderSignPage() {
             return (renderSignPage.latest ||= latestOnly(drawSignPage, () => el('overlay')))();
         }
         async function drawSignPage() {
             const page = await state.pdfDoc.getPage(state.currentPage + 1);
-            const viewport = page.getViewport({ scale: SCALE });
-            const canvas = el('canvas');
-            canvas.width = viewport.width;
-            canvas.height = viewport.height;
-            await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+            Object.assign(state, await drawEditorPage(page, el('canvas'), el('canvas-wrap')));
             el('page-indicator').textContent = `Page ${state.currentPage + 1} / ${state.totalPages}`;
             el('prev-page').disabled = state.currentPage === 0;
             el('next-page').disabled = state.currentPage === state.totalPages - 1;
@@ -1964,19 +2175,18 @@
         /* ---- Placed signature items: draggable + resizable ---- */
         function renderSignOverlay() {
             const overlay = el('overlay');
-            const canvas  = el('canvas');
-            overlay.style.width  = canvas.width + 'px';
-            overlay.style.height = canvas.height + 'px';
+            overlay.style.width  = state.viewWidth + 'px';
+            overlay.style.height = state.viewHeight + 'px';
             overlay.innerHTML = '';
             const items = state.pageItems[state.currentPage] || [];
             items.forEach(item => {
                 const wrap = document.createElement('div');
                 wrap.className = 'sign-item';
                 wrap.dataset.id = item.id;
-                wrap.style.left   = (item.x * SCALE) + 'px';
-                wrap.style.top    = (canvas.height - (item.y + item.height) * SCALE) + 'px';
-                wrap.style.width  = (item.width * SCALE) + 'px';
-                wrap.style.height = (item.height * SCALE) + 'px';
+                wrap.style.left   = (item.x * state.scale) + 'px';
+                wrap.style.top    = (state.viewHeight - (item.y + item.height) * state.scale) + 'px';
+                wrap.style.width  = (item.width * state.scale) + 'px';
+                wrap.style.height = (item.height * state.scale) + 'px';
 
                 const img = document.createElement('img');
                 img.src = item.dataUrl;
@@ -2013,11 +2223,10 @@
             let activePointerId = null;
 
             function applyPdfCoords(leftPx, topPx, widthPx, heightPx) {
-                const canvas = el('canvas');
-                item.width  = widthPx / SCALE;
-                item.height = heightPx / SCALE;
-                item.x = leftPx / SCALE;
-                item.y = (canvas.height - topPx - heightPx) / SCALE;
+                item.width  = widthPx / state.scale;
+                item.height = heightPx / state.scale;
+                item.x = leftPx / state.scale;
+                item.y = (state.viewHeight - topPx - heightPx) / state.scale;
             }
             function onPointerMove(e) {
                 if (activePointerId === null || e.pointerId !== activePointerId) return;
@@ -2107,7 +2316,7 @@
             const items = state.pageItems[state.currentPage] || [];
             const item = items.find(i => i.id === id);
             if (!item) return;
-            const offset = 10 / SCALE;
+            const offset = 10 / state.scale;
             items.push({ ...item, id: ++state.idCounter, x: item.x + offset, y: Math.max(0, item.y - offset) });
             renderSignOverlay();
         }
@@ -2242,10 +2451,10 @@
         }
 
         function addItemToCurrentPage(dataUrl, aspect) {
-            const canvas = el('canvas');
-            const pageWidthPt  = canvas.width / SCALE;
-            const pageHeightPt = canvas.height / SCALE;
-            const widthPt  = Math.min(180, canvas.width * 0.4) / SCALE;
+            const pageWidthPt  = state.viewWidth / state.scale;
+            const pageHeightPt = state.viewHeight / state.scale;
+            // In page units, so a signature comes out the same size on any screen.
+            const widthPt  = Math.min(120, pageWidthPt * 0.4);
             const heightPt = widthPt / (aspect || 2.5);
             const items = state.pageItems[state.currentPage] || (state.pageItems[state.currentPage] = []);
             items.push({
@@ -2313,8 +2522,9 @@
             if (!check.ok) { updateStatus('sign-status', check.msg, 'text-red'); return; }
             if (check.warn) updateStatus('sign-status', check.warn, '');
             const password = el('password').value;
-            const buffer = await toUint8(state.file);
-            pendingDownloads['sign-status'] = stem(state.file.name) + '_signed.pdf';
+            const file   = state.file;
+            const buffer = await toUint8(file);
+            pendingDownloads['sign-status'] = stem(file.name) + '_signed.pdf';
             runWhenReady('sign-status', () => {
                 pendingFooters['sign-status'] = el('footer')?.checked ?? false;
                 updateStatus('sign-status', 'Applying signatures...', '');
@@ -2409,7 +2619,7 @@
         updateStatus('fillform-status', `Loading ${f.name}...`, '');
         try {
             const buf = await f.arrayBuffer();
-            fillformPdfDoc = await pdfjsLib.getDocument({ data: buf, password: password || undefined }).promise;
+            fillformPdfDoc = await openPdf(buf, password);
             fillformTotalPages = fillformPdfDoc.numPages;
 
             // Fetch each page's annotations concurrently (independent reads) — merging into
@@ -2527,8 +2737,9 @@
         if (check.warn) updateStatus('fillform-status', check.warn, '');
         const password = document.getElementById('fillform-password').value;
         const flatten  = document.getElementById('fillform-flatten').checked;
-        const buffer   = await toUint8(fillformFile);
-        pendingDownloads['fillform-status'] = stem(fillformFile.name) + (flatten ? '_filled_flat.pdf' : '_filled.pdf');
+        const file     = fillformFile;
+        const buffer   = await toUint8(file);
+        pendingDownloads['fillform-status'] = stem(file.name) + (flatten ? '_filled_flat.pdf' : '_filled.pdf');
         runWhenReady('fillform-status', () => {
             pendingFooters['fillform-status'] = document.getElementById('fillform-footer')?.checked ?? false;
             updateStatus('fillform-status', 'Filling form...', '');
@@ -2619,8 +2830,9 @@
         }
         mismatchEl.hidden = true;
 
-        const buffer = await toUint8(protectInput.files[0]);
-        pendingDownloads['protect-status'] = stem(protectInput.files[0].name) + '_protected.pdf';
+        const file   = protectInput.files[0];
+        const buffer = await toUint8(file);
+        pendingDownloads['protect-status'] = stem(file.name) + '_protected.pdf';
         runWhenReady('protect-status', () => {
             pendingFooters['protect-status'] = false; // never chain into ADD_FOOTER — it would try to reopen the newly-encrypted file with a blank password
             updateStatus('protect-status', 'Encrypting...', '');
@@ -2649,8 +2861,9 @@
         if (check.warn) updateStatus('unlock-status', check.warn, '');
 
         const password = document.getElementById('unlock-password').value;
-        const buffer = await toUint8(unlockInput.files[0]);
-        pendingDownloads['unlock-status'] = stem(unlockInput.files[0].name) + '_unlocked.pdf';
+        const file   = unlockInput.files[0];
+        const buffer = await toUint8(file);
+        pendingDownloads['unlock-status'] = stem(file.name) + '_unlocked.pdf';
         runWhenReady('unlock-status', () => {
             pendingFooters['unlock-status'] = false;
             updateStatus('unlock-status', 'Removing encryption...', '');
@@ -2712,7 +2925,7 @@
             updateStatus('fillsign-status', `Loading ${f.name}...`, '');
             try {
                 const password = el('password').value;
-                state.pdfDoc = await pdfjsLib.getDocument({ data: await f.arrayBuffer(), password: password || undefined }).promise;
+                state.pdfDoc = await openPdf(await f.arrayBuffer(), password);
                 state.totalPages = state.pdfDoc.numPages;
 
                 // Fetch each page's annotations concurrently — same approach as Fill Forms.
@@ -2881,7 +3094,7 @@
             renderFillSignOverlay();
         }
 
-        el('overlay').addEventListener('pointerdown', e => {
+        el('overlay').addEventListener('click', e => {
             if (e.target !== el('overlay') || state.mode !== 'text') return;
             const rect = el('overlay').getBoundingClientRect();
             const px = e.clientX - rect.left, py = e.clientY - rect.top;
@@ -3205,8 +3418,9 @@
             const flatten = state.hasFields ? (el('flatten').checked) : false;
 
             const password = el('password').value;
-            const buffer = await toUint8(state.file);
-            pendingDownloads['fillsign-status'] = stem(state.file.name) + '_filled_signed.pdf';
+            const file   = state.file;
+            const buffer = await toUint8(file);
+            pendingDownloads['fillsign-status'] = stem(file.name) + '_filled_signed.pdf';
             runWhenReady('fillsign-status', () => {
                 pendingFooters['fillsign-status'] = el('footer')?.checked ?? false;
                 updateStatus('fillsign-status', 'Applying...', '');
@@ -3293,9 +3507,17 @@
         nudge.innerHTML = `
             <span>Liked it? Help others find NilPDF</span>
             <a class="nudge-tweet-btn" href="https://twitter.com/intent/tweet?text=${tweetText}" target="_blank" rel="noopener">Post on X</a>
-            <button class="nudge-copy-btn" onclick="navigator.clipboard.writeText('${payload.url}').then(()=>showToast('Link copied!'));this.textContent='Copied!'">Copy link</button>
-            <button class="nudge-dismiss" onclick="this.closest('.share-nudge').remove()" aria-label="Dismiss">✕</button>
+            <button class="nudge-copy-btn">Copy link</button>
+            <button class="nudge-dismiss" aria-label="Dismiss">✕</button>
         `;
+        // Listeners, not onclick="...": the link is built from the page's address,
+        // and text from an address has no business inside executable markup.
+        const copy = nudge.querySelector('.nudge-copy-btn');
+        copy.onclick = () => {
+            navigator.clipboard.writeText(payload.url).then(() => showToast('Link copied!'));
+            copy.textContent = 'Copied!';
+        };
+        nudge.querySelector('.nudge-dismiss').onclick = () => nudge.remove();
         document.body.appendChild(nudge);
         requestAnimationFrame(() => nudge.classList.add('share-nudge-visible'));
         setTimeout(() => { nudge.classList.remove('share-nudge-visible'); setTimeout(() => nudge.remove(), 400); }, 12000);
@@ -3503,3 +3725,5 @@
         if (e.target.id === 'feedback-modal') closeFeedback();
     });
 
+    // Last: every tool has attached its button handler by now.
+    oneRunAtATime();

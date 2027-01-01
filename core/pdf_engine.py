@@ -694,6 +694,7 @@ def process_bulk(action, file_names, js_buffers, status_id="", password=""):
 
     out_zip_stream = io.BytesIO()
     succeeded = 0
+    failed = []
     used_names = {}
     def _unique(zip_name):
         # Two uploaded files can share a name (e.g. from different folders), which
@@ -724,6 +725,7 @@ def process_bulk(action, file_names, js_buffers, status_id="", password=""):
                 # the zip and keep going instead of letting the exception escape
                 # and discard the whole in-progress archive.
                 zf.writestr(_unique(f"{base_name}_FAILED.txt"), f"Could not process \"{name}\": {exc}")
+                failed.append(name)
 
     if succeeded == 0:
         raise ValueError(
@@ -731,6 +733,9 @@ def process_bulk(action, file_names, js_buffers, status_id="", password=""):
             "If any are password-protected, check that the password entered is correct."
         )
 
+    # So the page can say which ones, not only the notes inside the archive.
+    import json
+    _post_progress(status_id, 99, "__STATS__:" + json.dumps({"succeeded": succeeded, "failed": failed}))
     return out_zip_stream.getvalue()
 
 
@@ -924,34 +929,525 @@ def process_add_footer(js_buf, status_id="", password=""):
     return out.getvalue()
 
 
-def process_repair(js_buf, status_id="", password=""):
-    """Attempt to recover pages from a corrupted or truncated PDF."""
-    _post_progress(status_id, 2, "Reading file data…")
-    buf = _ensure_py(js_buf)
-    _post_progress(status_id, 5, "Parsing PDF structure (may take a moment for large files)…")
-    reader = _open_reader(buf, password)
-    total = len(reader.pages)
-    if total == 0:
-        raise ValueError("PDF contains no pages.")
+# ── Repair: rebuilding a damaged file from what is left of it ───────────────
+#
+# A PDF ends with a table saying where each object is. A cut-off download has
+# lost that table, and often the list of pages too, while most of the pages
+# themselves are still there. So: find the objects by looking for them, write a
+# new table over them, and gather the pages directly if the list of them is
+# gone. The objects' own bytes are left as they are, which also keeps this
+# working for encrypted files.
+
+_WS = rb'[\x00\t\n\x0c\r ]'
+_OBJECT_HEADER = re.compile(rb'(?<![0-9])([0-9]{1,10})' + _WS + rb'+([0-9]{1,5})' + _WS + rb'+obj(?![A-Za-z0-9])')
+_STREAM_OR_END = re.compile(rb'(?<=>>)' + _WS + rb'*stream(?:\r\n|\n|\r)|endobj')
+_DIRECT_LENGTH = re.compile(rb'/Length' + _WS + rb'+([0-9]+)(?!' + _WS + rb'+[0-9]+' + _WS + rb'+R)')
+_ANY_LENGTH = re.compile(rb'/Length' + _WS + rb'+[0-9]+(?:' + _WS + rb'+[0-9]+' + _WS + rb'+R)?')
+_TRAILER = re.compile(rb'trailer' + _WS + rb'*(?=<<)')
+_INDIRECT_LENGTH = re.compile(rb'/Length' + _WS + rb'+([0-9]{1,10})' + _WS + rb'+[0-9]{1,5}' + _WS + rb'+R')
+_REFERENCE = re.compile(rb'(?<![0-9.])([0-9]{1,7})' + _WS + rb'+[0-9]{1,5}' + _WS + rb'+R(?![A-Za-z0-9])')
+_HIGHEST_OBJECT = 8_388_607          # the limit the PDF specification sets
+
+
+def _scan_objects(data):
+    """Find every object in `data`, whatever its cross-reference table says.
+
+    Returns a dict:
+      objects:  number -> (offset, generation), a later copy replacing an
+                earlier one, as incremental saves do
+      streams:  numbers of object streams, which hold further objects
+      trailers: (offset, dictionary bytes) of everything that may name the root
+      cut:      the stream object the file stops in the middle of, or None
+      end:      where the last whole object ends
+      lengths:  length object number -> the length of the stream that names it
+    """
+    found = {'objects': {}, 'streams': [], 'trailers': [], 'cut': None, 'end': 0, 'lengths': {}}
+    pos, marker = 0, None
+    while True:
+        header = _OBJECT_HEADER.search(data, pos)
+        if not header:
+            break
+        number, generation = int(header.group(1)), int(header.group(2))
+        pos = header.end()
+        if not 0 < number <= _HIGHEST_OBJECT or generation > 65535:
+            continue
+        # Reused while it is still ahead: searching afresh from every header
+        # would take quadratic time on a file of headers that never close.
+        if marker is None or marker.start() < header.end():
+            marker = _STREAM_OR_END.search(data, header.end())
+        if not marker:
+            break                                   # stops inside a dictionary
+        swallowed = _OBJECT_HEADER.search(data, header.end(), marker.start())
+        if swallowed:                               # this one never closed
+            found['objects'][number] = (header.start(), generation)
+            pos = swallowed.start()
+            continue
+        if marker.group(0) == b'endobj':
+            pos = marker.end()
+        else:
+            head = data[header.end():marker.start()]
+            body = marker.end()
+            length = _DIRECT_LENGTH.search(head)
+            if length and data[body + int(length.group(1)):body + int(length.group(1)) + 32].lstrip().startswith(b'endstream'):
+                close = data.find(b'endstream', body + int(length.group(1)))
+            else:
+                close = data.find(b'endstream', body)
+            if close < 0:
+                found['cut'] = (number, generation, head, data[body:])
+                break
+            indirect = _INDIRECT_LENGTH.search(head)
+            if indirect:
+                actual = data[body:close]
+                actual = actual[:-2] if actual.endswith(b'\r\n') else actual[:-1] if actual[-1:] in (b'\r', b'\n') else actual
+                found['lengths'][int(indirect.group(1))] = len(actual)
+            pos = close + len(b'endstream')
+            tail = data.find(b'endobj', pos, pos + 64)
+            if tail >= 0:
+                pos = tail + len(b'endobj')
+            if b'/ObjStm' in head:
+                found['streams'].append(number)
+            if b'/XRef' in head:
+                found['trailers'].append((header.start(), head))
+        found['objects'][number] = (header.start(), generation)
+        found['end'] = pos
+
+    for trailer in _TRAILER.finditer(data):
+        found['trailers'].append((trailer.start(), data[trailer.end():trailer.end() + 4096]))
+    found['trailers'].sort()
+    return found
+
+
+def _trailer_values(trailers):
+    """/Root, /Info, /Encrypt and /ID as they would be written in a new trailer,
+    taken from whatever trailers survived; a later one wins."""
+    from pypdf.generic import IndirectObject, read_object
+    values = {}
+    context = PdfWriter()
+    for _, raw in trailers:
+        try:
+            found = read_object(io.BytesIO(raw), context)
+            for key in ('/Root', '/Info', '/Encrypt', '/ID'):
+                if key not in found:
+                    continue
+                value = found.raw_get(key)
+                if isinstance(value, IndirectObject):
+                    values[key] = f'{value.idnum} {value.generation} R'.encode()
+                elif key == '/ID':
+                    parts = [getattr(part, 'original_bytes', None) for part in value]
+                    if all(isinstance(part, bytes) for part in parts):
+                        values[key] = b'[' + b' '.join(b'<' + part.hex().encode() + b'>' for part in parts) + b']'
+                elif key == '/Encrypt':
+                    out = io.BytesIO()
+                    value.write_to_stream(out)
+                    values[key] = out.getvalue()
+        except Exception:
+            continue
+    return values
+
+
+def _with_new_xref(base, entries, trailer, number):
+    """`base` followed by a cross-reference stream for `entries`, which maps an
+    object number to (1, offset, generation) or (2, object stream, position).
+    The stream is object `number`, which nothing in the file may refer to: a
+    reference to a lost object must stay unanswered, not find this."""
+    entries = dict(entries)
+    entries[0] = (0, 0, 65535)
+    entries[number] = (1, len(base) + 1, 0)
+    index, body, previous = [], bytearray(), None
+    for n in sorted(entries):
+        if previous is None or n != previous + 1:
+            index += [n, 0]
+        index[-1] += 1
+        previous = n
+        kind, first, second = entries[n]
+        body += bytes([kind]) + first.to_bytes(4, 'big') + second.to_bytes(2, 'big')
+    extra = b''.join(b' ' + key.encode() + b' ' + value for key, value in trailer.items())
+    head = (f'\n{number} 0 obj\n<< /Type /XRef /Size {number + 1} /W [1 4 2] '
+            f'/Index [{" ".join(map(str, index))}] /Length {len(body)}').encode()
+    return b''.join((base, head, extra, b' >>\nstream\n', bytes(body), b'\nendstream\nendobj\n',
+                     b'startxref\n', str(len(base) + 1).encode(), b'\n%%EOF\n'))
+
+
+_OPERATOR_END = re.compile(rb'(?<![A-Za-z(/])(?:Tj|TJ|ET|Td|TD|Tm|T\*|Q|Do|re|f\*?|S|B\*?|n)(?=[\x00\t\n\x0c\r ])')
+
+
+def _whole_instructions(head, data):
+    """Trim page content that stops mid-instruction back to its last whole one,
+    closing a text block left open. Anything that isn't page content (a font,
+    an image, an object stream) is returned as it is."""
+    if b'/Type' in head or b'/Subtype' in head or b'/Length1' in head:
+        return data
+    if not (b'BT' in data or re.search(rb' (?:re|cm|Do)[\x00\t\n\x0c\r ]', data)):
+        return data
+    ends = [match.end() for match in _OPERATOR_END.finditer(data)]
+    if not ends:
+        return data
+    data = data[:ends[-1]]
+    if data.rfind(b'BT') > data.rfind(b'ET'):
+        data += b' ET'
+    return data
+
+
+def _open_rebuilt(data, password):
+    """(reader, offsets, cut number) for a file rebuilt from its objects."""
+    import zlib
+    from pypdf.generic import IndirectObject
+
+    start = data.find(b'%PDF-')
+    data = data[start:] if 0 <= start <= 65536 else b'%PDF-1.7\n' + data
+    found = _scan_objects(data)
+    objects, cut = found['objects'], found['cut']
+    if not objects and not cut:
+        raise ValueError("No readable pages could be recovered.")
+    trailer = _trailer_values(found['trailers'])
+    base = data[:found['end']] + b'\n'
+    entries = {n: (1, offset, generation) for n, (offset, generation) in objects.items()}
+    position = {n: (offset, 0) for n, (offset, _) in objects.items()}
+    highest = max([0, *entries, *(int(m.group(1)) for m in _REFERENCE.finditer(data))])
+
+    # A stream whose length is kept in an object that was lost reads as empty.
+    # The length is known from the stream itself, so supply the object.
+    for number, length in found['lengths'].items():
+        if 0 < number <= _HIGHEST_OBJECT and number not in entries:
+            entries[number] = (1, len(base), 0)
+            position[number] = (len(base), 0)
+            base += b'%d 0 obj\n%d\nendobj\n' % (number, length)
+
+    cut_number = None
+    if cut and '/Encrypt' not in trailer:
+        # Keep what there is of the stream the file stops in: usually a page's
+        # text, most of which still decompresses.
+        number, generation, head, body = cut
+        try:
+            if b'/FlateDecode' in head and b'/DCTDecode' not in head:
+                body = zlib.compress(_whole_instructions(head, zlib.decompressobj().decompress(body, 50_000_000)))
+            elif b'/Filter' not in head:
+                body = _whole_instructions(head, body)
+            head = _ANY_LENGTH.sub(b'', head)
+            close = head.rindex(b'>>')
+            head = head[:close] + b' /Length %d ' % len(body) + head[close:]
+            entries[number] = (1, len(base), generation)
+            position[number] = (len(base), 0)
+            base += b'%d %d obj' % (number, generation) + head + b'stream\n' + body + b'\nendstream\nendobj\n'
+            cut_number = number
+            if b'/ObjStm' in head:
+                found['streams'].append(number)
+        except Exception:
+            pass
+
+    def open_now():
+        spare = max([highest, *entries]) + 1
+        reader = PdfReader(io.BytesIO(_with_new_xref(base, entries, trailer, spare)), strict=False)
+        if reader.is_encrypted and reader.decrypt(password or "") == 0:
+            raise ValueError("Incorrect password. Please enter the correct PDF password.")
+        return reader
+
+    if '/Encrypt' not in trailer:
+        # The trailer is gone: look for the encryption dictionary itself.
+        for number, (offset, generation) in objects.items():
+            chunk = data[offset:offset + 2048].split(b'endobj')[0]
+            if re.search(rb'/Filter' + _WS + rb'*/Standard', chunk) and b'/O' in chunk and b'/U' in chunk:
+                trailer['/Encrypt'] = f'{number} {generation} R'.encode()
+
+    reader = open_now()
+    # Objects packed inside object streams have no header to find.
+    for number in dict.fromkeys(found['streams']):
+        try:
+            offset, generation = position[number][0], entries[number][2]
+            stream = reader.get_object(IndirectObject(number, generation, reader))
+            payload = stream.get_data()
+            highest = max([highest, *(int(m.group(1)) for m in _REFERENCE.finditer(payload))])
+            numbers = payload[:int(stream['/First'])].split()[0::2][:int(stream['/N'])]
+            if number == cut_number:
+                numbers = numbers[:-1]              # the last one is likely cut short
+            for index, member in enumerate(map(int, numbers)):
+                if 0 < member <= _HIGHEST_OBJECT and (member not in position or position[member] < (offset, index)):
+                    entries[member] = (2, number, index)
+                    position[member] = (offset, index)
+        except Exception:
+            continue
+    reader = open_now()
+
+    if '/Root' not in trailer:
+        for number in sorted(position, key=position.get, reverse=True):
+            obj = _lookup(reader, number, entries)
+            if obj is not None and obj.get('/Type') == '/Catalog':
+                trailer['/Root'] = f'{number} {entries[number][2] if entries[number][0] == 1 else 0} R'.encode()
+                reader = open_now()
+                break
+    return reader, entries, position, cut_number
+
+
+def _lookup(reader, number, entries):
+    """The dictionary numbered `number`, or None."""
+    from pypdf.generic import DictionaryObject, IndirectObject
+    try:
+        kind, _, generation = entries[number]
+        obj = reader.get_object(IndirectObject(number, generation if kind == 1 else 0, reader))
+    except Exception:
+        return None
+    return obj if isinstance(obj, DictionaryObject) else None
+
+
+# Links from a page to other pages or to things that don't show on it.
+_NOT_DRAWN = ('/Parent', '/P', '/Dest', '/A', '/AA', '/B', '/StructParent', '/Metadata', '/PieceInfo')
+
+
+def _lost(value, cut_number, seen, depth=0):
+    """True if anything `value` refers to, at any depth, is gone or cut short."""
+    from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NullObject
+    if isinstance(value, IndirectObject):
+        number = value.idnum
+        if number == cut_number:
+            return True
+        if number in seen:
+            return seen[number]
+        seen[number] = False              # a loop back here is not a loss
+        try:
+            target = value.get_object()
+            missing = target is None or isinstance(target, NullObject) or _lost(target, cut_number, seen, depth + 1)
+        except Exception:
+            missing = True
+        seen[number] = missing
+        return missing
+    if depth > 40:
+        return False
+    if isinstance(value, DictionaryObject):
+        return any([_lost(value.raw_get(k), cut_number, seen, depth + 1) for k in value if k not in _NOT_DRAWN])
+    if isinstance(value, ArrayObject):
+        return any([_lost(item, cut_number, seen, depth + 1) for item in value])
+    return False
+
+
+def _page_state(page, cut_number=None, seen=None):
+    """(complete, has_content): is everything the page draws with still there?
+    `seen` caches what has been checked, as pages share fonts and images."""
+    from pypdf.generic import ArrayObject
+    seen = {} if seen is None else seen
+    complete, content = True, False
+    try:
+        if '/Contents' in page:
+            parts = page['/Contents']
+            for part in parts if isinstance(parts, ArrayObject) else [parts]:
+                try:
+                    stream = part.get_object()
+                    decoded = stream.get_data()
+                    content = bool(decoded.strip()) or content
+                    # pypdf returns nothing, without complaint, for data it
+                    # cannot unpack (encrypted, with the key lost). Even empty
+                    # content packs to only a few bytes.
+                    if not decoded and len(getattr(stream, '_data', b'')) > 16:
+                        complete = False
+                except Exception:
+                    complete = False
+        for key in ('/Contents', '/Resources', '/Annots'):
+            if key in page and _lost(page.raw_get(key), cut_number, seen):
+                complete = False
+    except Exception:
+        complete = False
+    return complete, content
+
+
+def _declared_page_count(reader):
+    try:
+        return int(reader.root_object['/Pages']['/Count'])
+    except Exception:
+        return 0
+
+
+def _as_read(buf, password):
+    """The repair pypdf manages by itself, or None."""
+    try:
+        reader = _open_reader(buf, password)
+        pages = list(reader.pages)
+    except ValueError as err:
+        if 'Incorrect password' in str(err):
+            raise
+        return None
+    except Exception:
+        return None
+    if not pages:
+        return None
+    seen = {}
+    states = [_page_state(page, None, seen) for page in pages]
+    return {'reader': reader, 'pages': pages, 'states': states, 'whole': True,
+            'declared': _declared_page_count(reader), 'listed': _declared_page_count(reader) > 0}
+
+
+def _salvaged(buf, password):
+    """The repair made from the objects found in the file, or None."""
+    from pypdf import PageObject
+    from pypdf.generic import ArrayObject, IndirectObject, NameObject, NumberObject
+
+    try:
+        reader, entries, position, cut_number = _open_rebuilt(buf, password)
+    except ValueError as err:
+        if 'Incorrect password' in str(err):
+            raise
+        return None
+    except Exception:
+        return None
+
+    page_objects, page_nodes = {}, {}
+    for number in sorted(position, key=position.get):
+        obj = _lookup(reader, number, entries)
+        if obj is None:
+            continue
+        kind = obj.get('/Type')
+        if kind == '/Page':
+            page_objects[number] = obj
+        elif kind == '/Pages':
+            page_nodes[number] = obj
+
+    def walk(node, seen, out):
+        """Page numbers below `node`, in order; False if anything is missing."""
+        whole = True
+        try:
+            kids = node['/Kids']
+        except Exception:
+            return False
+        for kid in kids:
+            number = getattr(kid, 'idnum', None)
+            if number in seen:
+                continue
+            seen.add(number)
+            if number in page_objects:
+                out.append(number)
+            elif number in page_nodes:
+                whole = walk(page_nodes[number], seen, out) and whole
+            else:
+                whole = False
+        return whole
+
+    # Is the document's own list of pages complete? `listed` says whether the
+    # top of it survived, which is what tells how many pages there were.
+    order, intact, declared, listed = [], False, 0, False
+    try:
+        top = reader.root_object['/Pages']
+        declared = int(top.get('/Count', 0))
+        listed = declared > 0
+        intact = walk(top, set(), order) and bool(order) and len(order) >= declared
+    except Exception:
+        pass
+
+    if not intact:
+        # Gather the pages from whichever parts of the list survived, and any
+        # page no surviving part mentions; put them in the order they appear.
+        seen, groups = set(), []
+        children = {getattr(k, 'idnum', None) for n in page_nodes.values() for k in n.get('/Kids', [])}
+        for number, node in page_nodes.items():
+            if number in children:
+                continue
+            seen.add(number)
+            run = []
+            walk(node, seen, run)
+            if run:
+                groups.append(run)
+        groups += [[number] for number in page_objects if number not in seen]
+        groups.sort(key=lambda run: min(position[n] for n in run))
+        order = [number for run in groups for number in run]
+        declared = max([declared] + [int(n.get('/Count', 0) or 0) for n in page_nodes.values()])
+    if not order:
+        return None
+
+    boxes = [tuple(page_objects[n]['/MediaBox']) for n in order if '/MediaBox' in page_objects[n]]
+    usual = max(set(boxes), key=boxes.count) if boxes else (0, 0, 612, 792)
+    pages = []
+    for number in order:
+        obj = page_objects[number]
+        # Settings a page inherits from the list it sat in.
+        for key in ('/Resources', '/MediaBox', '/CropBox', '/Rotate'):
+            node, hops = obj, 0
+            while key not in obj and hops < 32 and '/Parent' in node:
+                hops += 1
+                try:
+                    node = node['/Parent']
+                    if key in node:
+                        obj[NameObject(key)] = node.raw_get(key)
+                except Exception:
+                    break
+        if '/MediaBox' not in obj:
+            obj[NameObject('/MediaBox')] = ArrayObject(NumberObject(int(v)) for v in usual)
+        kind, _, generation = entries[number]
+        page = PageObject(reader, IndirectObject(number, generation if kind == 1 else 0, reader))
+        page.update(obj)
+        pages.append(page)
+    seen = {}
+    states = [_page_state(page, cut_number, seen) for page in pages]
+    return {'reader': reader, 'pages': pages, 'states': states, 'whole': intact,
+            'declared': declared, 'listed': listed}
+
+
+def _write_repaired(attempt):
+    """(PDF bytes, states of the pages that went into it)."""
+    def save(writer):
+        _stamp_producer(writer)
+        out = io.BytesIO()
+        writer.write(out)
+        return out.getvalue()
+
+    if attempt['whole']:
+        # The document holds together, so keep all of it: bookmarks, form
+        # fields and title as well as the pages.
+        try:
+            writer = PdfWriter(clone_from=attempt['reader'])
+            if len(writer.pages) == len(attempt['pages']):
+                return save(writer), attempt['states']
+        except Exception:
+            pass
     writer = PdfWriter()
-    recovered, skipped = 0, 0
-    for i, page in enumerate(reader.pages):
+    states = []
+    for page, state in zip(attempt['pages'], attempt['states']):
         try:
             writer.add_page(page)
-            recovered += 1
+            states.append(state)
         except Exception:
-            skipped += 1
-        _post_progress(status_id, int(20 + (i + 1) / total * 70),
-                       f"Recovered {recovered} of {total} pages…")
-    if recovered == 0:
+            pass
+    return save(writer), states
+
+
+def process_repair(js_buf, status_id="", password=""):
+    """Attempt to recover pages from a corrupted or truncated PDF."""
+    def rank(attempt):
+        if attempt is None:
+            return (-1, -1)
+        return (sum(complete for complete, _ in attempt['states']), len(attempt['pages']))
+
+    def finished(attempt):
+        # A file that doesn't end where a PDF should has lost something, and
+        # what pypdf reads from it may be an older, shorter list of pages.
+        return (attempt is not None and all(complete for complete, _ in attempt['states'])
+                and len(attempt['pages']) >= attempt['declared'] and not cut_off)
+
+    _post_progress(status_id, 2, "Reading file data…")
+    buf = bytes(_ensure_py(js_buf))
+    cut_off = b'%%EOF' not in buf[-1024:]
+    _post_progress(status_id, 10, "Reading the document structure…")
+    attempt = _as_read(buf, password)
+    declared = attempt['declared'] if attempt else 0
+    if not finished(attempt):
+        _post_progress(status_id, 35, "Searching the file for pages (may take a moment)…")
+        rebuilt = _salvaged(buf, password)
+        if rebuilt:
+            declared = max(declared, rebuilt['declared'])
+            if rank(rebuilt) > rank(attempt) or (attempt and rank(rebuilt) == rank(attempt) and rebuilt['listed'] > attempt['listed']):
+                attempt = rebuilt
+    if attempt is None:
         raise ValueError("No readable pages could be recovered.")
-    _post_progress(status_id, 95, f"Finalising: {recovered} pages recovered, {skipped} skipped…")
-    _stamp_producer(writer)
-    out = io.BytesIO()
-    writer.write(out)
+
+    _post_progress(status_id, 80, "Writing the repaired file…")
+    result, states = _write_repaired(attempt)
+    complete = sum(ok for ok, _ in states)
+    if not states or (complete == 0 and not any(content for _, content in states)):
+        raise ValueError("No readable pages could be recovered.")
+    total = max(declared, len(states))
     import json
-    _post_progress(status_id, 99, "__STATS__:" + json.dumps({"recovered": recovered, "skipped": skipped, "total": total}))
-    return out.getvalue()
+    _post_progress(status_id, 99, "__STATS__:" + json.dumps({
+        "recovered": complete, "incomplete": len(states) - complete,
+        "missing": total - len(states), "total": total,
+        # Without the list of pages there is no knowing how many there were.
+        "total_known": attempt['listed'], "cut_off": cut_off}))
+    return result
 
 
 def process_edit(js_buf, edits, status_id="", password=""):

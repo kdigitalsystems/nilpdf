@@ -108,9 +108,9 @@ report, so a narrowed check never looks like a full one.
 
 `@v0` always points at the newest 0.x release, so fixes, including security
 updates to the PDF library, reach you without editing your workflow. To choose
-when you update instead, pin a release (`kdigitalsystems/nilpdf@v0.4.1`) or,
+when you update instead, pin a release (`kdigitalsystems/nilpdf@v0.4.2`) or,
 for the strongest supply-chain guarantee, a commit
-(`kdigitalsystems/nilpdf@<commit-sha> # v0.4.1`), and let Dependabot propose
+(`kdigitalsystems/nilpdf@<commit-sha> # v0.4.2`), and let Dependabot propose
 the bumps.
 
 The action needs Python 3.10 or newer on the runner. GitHub-hosted runners
@@ -133,7 +133,7 @@ The same check as a command, for scripts, pre-commit and other CI systems. It
 runs locally and makes no network requests:
 
 ```bash
-pip install git+https://github.com/kdigitalsystems/nilpdf@v0.4.1
+pip install git+https://github.com/kdigitalsystems/nilpdf@v0.4.2
 nilpdf check-redaction filing.pdf      # exit 0 clean, 1 hidden text, 2 couldn't check
 nilpdf check-redaction published/      # every PDF under a directory
 ```
@@ -141,8 +141,8 @@ nilpdf check-redaction published/      # every PDF under a directory
 Or run it once without installing anything, with [uv](https://docs.astral.sh/uv/) or pipx:
 
 ```bash
-uvx --from git+https://github.com/kdigitalsystems/nilpdf@v0.4.1 nilpdf check-redaction filing.pdf
-pipx run --spec git+https://github.com/kdigitalsystems/nilpdf@v0.4.1 nilpdf check-redaction filing.pdf
+uvx --from git+https://github.com/kdigitalsystems/nilpdf@v0.4.2 nilpdf check-redaction filing.pdf
+pipx run --spec git+https://github.com/kdigitalsystems/nilpdf@v0.4.2 nilpdf check-redaction filing.pdf
 ```
 
 It's also a pre-commit hook (`id: check-redaction`) and a Python API
@@ -203,7 +203,7 @@ runtime is cached the tools do not touch the network at all.
 | **From Images** | Combine images into a single PDF |
 | **Watermark** | Overlay diagonal text on every page with adjustable opacity |
 | **Page Numbers** | Stamp page numbers in any of six positions |
-| **Repair** | Recover pages from corrupted or truncated PDFs |
+| **Repair** | Recover the pages still in a corrupted or cut-off PDF, and say what is missing |
 | **Inspect** | View metadata and page information |
 | **Redact** | Black out sensitive areas and add text notes to a PDF |
 | **Check Redaction** | Find text still hiding in a "redacted" PDF: under black boxes and white-out, highlighted in black, in unapplied redactions, or in earlier saved versions |
@@ -401,7 +401,7 @@ installs the package from that same tag. Pushing a version tag runs
    examples in `README.md` and `python/README.md` (tests check they match),
    and merge to `main`.
 2. Tag the merge commit and push the tag:
-   `git tag -a v0.4.1 -m "nilpdf 0.4.1" && git push origin v0.4.1`
+   `git tag -a v0.4.2 -m "nilpdf 0.4.2" && git push origin v0.4.2`
 
 The workflow refuses to release unless the tag matches `__version__` and is on
 `main`. It runs the unit tests at that commit, builds the sdist and wheel,

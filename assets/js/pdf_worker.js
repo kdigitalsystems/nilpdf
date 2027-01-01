@@ -192,6 +192,20 @@ function nullsToUndefined(value) {
     return value;
 }
 
+// Pyodide surfaces a raised Python exception as a full traceback dump in
+// .message ("Traceback (most recent call last):\n  File...\nValueError: the
+// actual message"). Only the exception's own sentence should reach the user.
+// Not every exception is named "...Error" (zlib.error, struct.error), and some
+// carry no message at all (MemoryError).
+function plainMessage(raw) {
+    const lines = raw.trim().split('\n');
+    const last = lines[lines.length - 1];
+    const match = raw.includes('Traceback (most recent call last)')
+        ? last.match(/^[\w.]+(?::\s*(.*))?$/)
+        : last.match(/^[\w.]+(?:Error|Exception):\s*(.*)$/);
+    return match ? match[1] || last : raw;
+}
+
 self.onmessage = async (event) => {
     await engineBooting;
     const { id, action } = event.data;
@@ -261,25 +275,15 @@ self.onmessage = async (event) => {
         postMessage({ type: 'SUCCESS', id, result: result_uint8, isZip, isText }, [result_uint8.buffer]);
 
     } catch (error) {
-        // Pyodide surfaces a raised Python exception as a full traceback dump
-        // in .message ("Traceback (most recent call last):\n  File...\n
-        // ValueError: the actual message"), not just the exception's own
-        // text — pull out the last "SomeError: message" line so a clean
-        // sentence reaches the user instead of stack-trace noise.
-        let msg = error.message || String(error);
-        const lines = msg.trim().split('\n');
-        const lastLineMatch = lines[lines.length - 1].match(/^[\w.]+(?:Error|Exception):\s*(.*)$/);
-        if (lastLineMatch) msg = lastLineMatch[1];
+        let msg = plainMessage(error.message || String(error));
 
-        // UNLOCK's own errors are already specific, user-facing sentences
-        // ("not protected", "needs the owner password") — collapsing them
-        // to a generic "incorrect password" would actively mislead, so only
-        // every other action gets the blanket remap. Match only the exact
-        // phrase _open_reader's decrypt failure always uses, not a bare
-        // "password" substring — other validation errors legitimately
-        // mention the word "password" (e.g. Protect's "Enter a password to
-        // protect this PDF." when the new-password field is left blank) and
-        // would otherwise be misreported as a wrong source-file password.
+        // After a crash inside the WebAssembly runtime every later call fails
+        // too. Say so, and the page will start a new engine.
+        if (/Pyodide (already fatally failed|has suffered a fatal error)/i.test(error.message || String(error))) {
+            postMessage({ type: 'ENGINE_DEAD', id });
+            return;
+        }
+
         if (action !== 'UNLOCK' && msg.includes('Incorrect password')) {
             msg = 'Incorrect or missing password.';
         }
